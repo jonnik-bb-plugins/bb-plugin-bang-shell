@@ -1421,3 +1421,63 @@ for (const prompt of ["Выберите вариант: ", "Имя: ", "1) one\r
     assert.equal(c.reveals.length, 1);
   });
 }
+
+test("input prompt: ordinary output never reveals early; one fallback reveal at waitSeconds", async () => {
+  const c = core({ pollIntervalMs: 50, waitSeconds: 1 });
+  c.state.terminalStatus = "running";
+  c.state.output = "Building...\r\nResults:\r\n";
+  await c.load();
+  const t0 = Date.now();
+  const { row } = await c.send("build", OWN);
+  await pause(700);
+  assert.deepEqual(c.reveals, [], "a finished line is not a prompt");
+  await c.drive(row!, () => c.sent.length === 1);
+  assert.ok(Date.now() - t0 >= 900, "message waits for waitSeconds");
+  assert.equal(c.reveals.length, 1);
+  assert.match(c.sent[0], /still running/);
+  c.reload();
+});
+
+test("input prompt: reveals once and is capped by threadShellWaitSeconds after the reveal", async () => {
+  const c = core({ pollIntervalMs: 50, waitSeconds: 1, threadShellWaitSeconds: 1 });
+  c.state.terminalStatus = "running";
+  c.state.output = "Continue? [y/N] ";
+  await c.load();
+  const { row } = await c.send("installer", OWN);
+  await waitUntil(() => c.reveals.length === 1);
+  const revealedAt = Date.now();
+  await c.drive(row!, () => c.sent.length === 1);
+  const waited = Date.now() - revealedAt;
+  assert.ok(waited >= 800 && waited < 2500, `sent ${waited} ms after the reveal`);
+  assert.match(c.sent[0], /still running/);
+  assert.equal(c.reveals.length, 1, "the deadline does not reveal a second time");
+  c.reload();
+});
+
+test("input prompt: a line ending in a colon that keeps growing does not reveal", async () => {
+  const c = core({ pollIntervalMs: 50, waitSeconds: 60 });
+  c.state.terminalStatus = "running";
+  c.state.output = "Loading:";
+  await c.load();
+  const { row } = await c.send("loader", OWN);
+  await waitUntil(() => c.state.outputCalls > 0);
+  await pause(100);
+  c.state.output = "\r\nnext line\r\n";
+  await pause(600);
+  assert.deepEqual(c.reveals, []);
+  c.state.terminalStatus = "exited";
+  await c.drive(row!, () => c.sent.length === 1);
+  assert.deepEqual(c.reveals, []);
+});
+
+test("input prompt: colour codes around a prompt are stripped before matching", async () => {
+  const c = core({ pollIntervalMs: 50, waitSeconds: 60 });
+  c.state.terminalStatus = "running";
+  c.state.output = "\u001b[1mContinue?\u001b[0m ";
+  await c.load();
+  const { row } = await c.send("coloured", OWN);
+  await waitUntil(() => c.reveals.length === 1);
+  c.state.terminalStatus = "exited";
+  await c.drive(row!, () => c.sent.length === 1);
+  assert.equal(c.reveals.length, 1);
+});
