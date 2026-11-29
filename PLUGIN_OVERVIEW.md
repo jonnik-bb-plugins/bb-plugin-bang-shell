@@ -23,7 +23,8 @@ what the command prints: the output goes to the agent.
   agent as two blocks, the command and its output (with the exit code when it
   is not zero), so the next answer starts from the real result.
 - A recognizable input prompt or choice opens the command's Terminal tab
-  automatically, extending the wait to give you time to answer. Without a
+  automatically, extending the wait to give you time to answer; the queued
+  card then reads "Waiting for your input…". Without a
   recognized prompt, a still-running command opens its tab at the regular
   wait limit (30 seconds by default) and sends output so far to the agent.
   The command keeps running there.
