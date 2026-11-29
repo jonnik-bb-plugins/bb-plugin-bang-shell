@@ -6,6 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+
+- The `threadShellWaitSeconds` setting label now reads "Seconds to wait for
+  input or the thread shell".
+
+### Fixed
+
+- The queued card of a standard run shows "Waiting for your input…: <command>"
+  instead of "Running: <command>" once its terminal tab was opened for a prompt.
+
 ## [0.5.0] - 2026-11-27
 
 ### Added

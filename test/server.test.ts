@@ -1454,6 +1454,19 @@ test("input prompt: reveals once and is capped by threadShellWaitSeconds after t
   c.reload();
 });
 
+test("input prompt: the held row reads Waiting for your input after a reveal", async () => {
+  const c = core({ pollIntervalMs: 50, waitSeconds: 60 });
+  c.state.terminalStatus = "running";
+  c.state.output = "Continue? [y/N] ";
+  await c.load();
+  const { row } = await c.send("installer", OWN);
+  assert.match((await c.reask(row!)).reason!, /^Running: installer/);
+  await waitUntil(() => c.reveals.length === 1);
+  assert.equal((await c.reask(row!)).reason, "Waiting for your input…: installer");
+  c.state.terminalStatus = "exited";
+  await c.drive(row!, () => c.sent.length === 1);
+});
+
 test("input prompt: a line ending in a colon that keeps growing does not reveal", async () => {
   const c = core({ pollIntervalMs: 50, waitSeconds: 60 });
   c.state.terminalStatus = "running";
