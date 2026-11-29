@@ -6,6 +6,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-11-30
+
+### Changed
+
+- The `threadShellWaitSeconds` setting label now reads "Seconds to wait for
+  input or the thread shell".
+
+### Fixed
+
+- The queued card of a standard run shows "Waiting for your input…: <command>"
+  instead of "Running: <command>" once its terminal tab was opened for a prompt.
+
 ## [0.5.0] - 2026-11-27
 
 ### Added
@@ -123,6 +135,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   host where the session runs. The command and its output are sent to the
   agent as two blocks. All tunables are plugin settings.
 
+[0.5.1]: https://github.com/jonnik-bb-plugins/bb-plugin-bang-shell/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/jonnik-bb-plugins/bb-plugin-bang-shell/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/jonnik-bb-plugins/bb-plugin-bang-shell/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/jonnik-bb-plugins/bb-plugin-bang-shell/compare/v0.2.2...v0.3.0

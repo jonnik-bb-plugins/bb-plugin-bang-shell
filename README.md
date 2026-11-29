@@ -63,7 +63,7 @@ Multi-line messages run as a script.
 
 If a running command shows a recognizable input prompt or choice, Bang Shell
 opens that command's existing tab in the current thread's Terminal panel. Type
-your answer there. Bang Shell gives you up to `threadShellWaitSeconds` to answer
+your answer there; the queued card then reads "Waiting for your input…". Bang Shell gives you up to `threadShellWaitSeconds` to answer
 and finish, while keeping at least the original `waitSeconds` deadline. For a
 silent read or an unrecognized prompt, the tab opens at `waitSeconds` if the
 command is still running, and the message is sent with the output captured so

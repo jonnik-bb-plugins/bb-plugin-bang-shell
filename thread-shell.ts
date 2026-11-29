@@ -3,7 +3,6 @@
 // announcements. The marks are private OSC sequences, invisible in the panel:
 //   ESC ] 7777 ; <nonce> ; S BEL        a command starts executing
 //   ESC ] 7777 ; <nonce> ; E ; <n> BEL  the prompt is back, last command exited with n
-// Design and rationale: docs/proposals/thread-shell.md.
 import { randomBytes, randomInt } from "node:crypto";
 
 const ESC = "\u001b";

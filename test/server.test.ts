@@ -1378,7 +1378,7 @@ test("input prompt: split output reveals its own terminal once, stays queued and
   assert.deepEqual(c.sent, [], "prompt extends the wait past waitSeconds");
   c.reload();
   await c.load();
-  await c.reask(row!);
+  assert.equal((await c.reask(row!)).reason, "Waiting for your input…: installer");
   await pause(400);
   assert.equal(c.reveals.length, 1, "reload does not reveal twice");
   c.state.output = "accepted\r\n";
@@ -1421,3 +1421,79 @@ for (const prompt of ["Выберите вариант: ", "Имя: ", "1) one\r
     assert.equal(c.reveals.length, 1);
   });
 }
+
+test("input prompt: ordinary output never reveals early; one fallback reveal at waitSeconds", async () => {
+  const c = core({ pollIntervalMs: 50, waitSeconds: 1 });
+  c.state.terminalStatus = "running";
+  c.state.output = "Building...\r\nResults:\r\n";
+  await c.load();
+  const t0 = Date.now();
+  const { row } = await c.send("build", OWN);
+  await pause(700);
+  assert.deepEqual(c.reveals, [], "a finished line is not a prompt");
+  await c.drive(row!, () => c.sent.length === 1);
+  assert.ok(Date.now() - t0 >= 900, "message waits for waitSeconds");
+  assert.equal(c.reveals.length, 1);
+  assert.match(c.sent[0], /still running/);
+  c.reload();
+});
+
+test("input prompt: reveals once and is capped by threadShellWaitSeconds after the reveal", async () => {
+  const c = core({ pollIntervalMs: 50, waitSeconds: 1, threadShellWaitSeconds: 2 });
+  c.state.terminalStatus = "running";
+  c.state.output = "Continue? [y/N] ";
+  await c.load();
+  const { row } = await c.send("installer", OWN);
+  await waitUntil(() => c.reveals.length === 1);
+  const revealedAt = Date.now();
+  await c.drive(row!, () => c.sent.length === 1);
+  const waited = Date.now() - revealedAt;
+  assert.ok(waited >= 1800 && waited < 3200, `sent ${waited} ms after the reveal`);
+  assert.match(c.sent[0], /still running/);
+  assert.equal(c.reveals.length, 1, "the deadline does not reveal a second time");
+  c.reload();
+});
+
+test("input prompt: the held row reads Waiting for your input after a reveal", async () => {
+  const c = core({ pollIntervalMs: 50, waitSeconds: 60 });
+  c.state.terminalStatus = "running";
+  c.state.output = "Continue? [y/N] ";
+  await c.load();
+  const { row } = await c.send("installer", OWN);
+  assert.match((await c.reask(row!)).reason!, /^Running: installer/);
+  await waitUntil(() => c.reveals.length === 1);
+  assert.equal((await c.reask(row!)).reason, "Waiting for your input…: installer");
+  c.state.terminalStatus = "exited";
+  await c.drive(row!, () => c.sent.length === 1);
+});
+
+test("input prompt: a colon-terminated line reveals only after the output goes quiet", async () => {
+  const c = core({ pollIntervalMs: 50, waitSeconds: 60 });
+  c.state.terminalStatus = "running";
+  c.state.output = "step 0:";
+  await c.load();
+  const { row } = await c.send("loader", OWN);
+  for (let n = 1; n <= 5; n += 1) {
+    await pause(120);
+    c.state.output = `\r\nstep ${n}:`;
+  }
+  const lastChunk = Date.now();
+  assert.deepEqual(c.reveals, [], "no reveal while output keeps coming");
+  await waitUntil(() => c.reveals.length === 1);
+  assert.ok(Date.now() - lastChunk >= 250, `revealed ${Date.now() - lastChunk} ms after the last chunk`);
+  c.state.terminalStatus = "exited";
+  await c.drive(row!, () => c.sent.length === 1);
+  assert.equal(c.reveals.length, 1);
+});
+
+test("input prompt: colour codes around a prompt are stripped before matching", async () => {
+  const c = core({ pollIntervalMs: 50, waitSeconds: 60 });
+  c.state.terminalStatus = "running";
+  c.state.output = "\u001b[1mContinue?\u001b[0m ";
+  await c.load();
+  const { row } = await c.send("coloured", OWN);
+  await waitUntil(() => c.reveals.length === 1);
+  c.state.terminalStatus = "exited";
+  await c.drive(row!, () => c.sent.length === 1);
+  assert.equal(c.reveals.length, 1);
+});

@@ -314,7 +314,7 @@ export default async function plugin(bb: BbPluginApi) {
     },
     threadShellWaitSeconds: {
       type: "number",
-      label: "Seconds to wait in the thread shell",
+      label: "Seconds to wait for input or the thread shell",
       description:
         "0–3600. Wait for a thread shell command to finish, or allow this much time after revealing a normal run's input prompt. Ctrl-C ends the command; after the timeout, send output so far.",
       default: DEFAULTS.threadShellWaitSeconds,
@@ -874,7 +874,8 @@ export default async function plugin(bb: BbPluginApi) {
     // Polling may resume here; rewrites start from `onQueued`, outside the dispatch pass.
     if (job.state !== "done") ensureWork(job.id);
     const delay = job.state === "done" ? REASK_MS * 2 ** job.rewriteAttempts : REASK_MS;
-    return holdWait(`Running: ${job.command}`, delay);
+    const status = job.revealedAt && job.state !== "done" ? "Waiting for your input…" : "Running";
+    return holdWait(`${status}: ${job.command}`, delay);
   }
 
   bb.experimental_hooks.on("message.dispatch", async (ctx: MessageDispatchHookContext) => {
