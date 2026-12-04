@@ -320,6 +320,10 @@ function core(settings: Record<string, unknown> = {}, kvDelayMs = 0) {
     /** The next N `kv.delete` calls on `watch:` keys throw. */
     failDeletes: 0,
     failWatchList: false,
+    /** The next N `kv.get` calls on `watch:` keys throw. */
+    failWatchGets: 0,
+    /** The next N `kv.list("auth:")` calls throw. */
+    failAuthList: 0,
     failRecheck: false,
     /** How `threads.send` ends: `accept-then-reject` records the call, then throws. */
     sendMode: "resolve" as "resolve" | "reject" | "accept-then-reject" | "block",
@@ -362,6 +366,10 @@ function core(settings: Record<string, unknown> = {}, kvDelayMs = 0) {
     storage: {
       kv: {
         get: async (k: string) => {
+          if (state.failWatchGets > 0 && k.startsWith("watch:")) {
+            state.failWatchGets -= 1;
+            throw new Error("get failed");
+          }
           for (const [prefix, ms] of staleReads) {
             if (!k.startsWith(prefix)) continue;
             staleReads.delete(prefix);
@@ -384,6 +392,10 @@ function core(settings: Record<string, unknown> = {}, kvDelayMs = 0) {
           kvStore.delete(k);
         },
         list: async (p = "") => {
+          if (p === "auth:" && state.failAuthList > 0) {
+            state.failAuthList -= 1;
+            throw new Error("list failed");
+          }
           if (p === "watch:") {
             listCalls.watch += 1;
             if (state.failWatchList) throw new Error("list failed");
@@ -1942,6 +1954,8 @@ for (const mode of ["reject", "accept-then-reject"] as const) {
     assert.equal(c.sendCalls.length, 1);
     assert.deepEqual(watchKeys(c), []);
     assert.equal(c.logs.filter((l) => l.level === "warn").length, 1);
+    await pause(WATCH_TIMING.pollMs + 25);
+    assert.deepEqual(c.closed, []);
   });
 }
 
@@ -2122,6 +2136,52 @@ test("a failing recheck does not skip watch resumption", async (t) => {
   assert.equal(c.sendCalls.length, 1);
 });
 
+test("a watch armed before the startup resume runs one loop and one send", async (t) => {
+  const c = core(WATCH_SETTINGS);
+  fastWatch(t, c, 50);
+  await armed(c);
+  await until(() => c.listCalls.watch >= 1, 6000);
+  await pause(100);
+  const before = c.getCalls.length;
+  const start = Date.now();
+  await pause(500);
+  const window = Date.now() - start;
+  const calls = c.getCalls.length - before;
+  assert.ok(calls <= window / 50 + 2, `${calls} gets in ${window} ms: more than one loop`);
+  assert.ok(calls >= 2, `${calls} gets`);
+  endSession(c);
+  await until(() => c.sendCalls.length === 1);
+  await pause(150);
+  assert.equal(c.sendCalls.length, 1);
+});
+
+test("a kv read failure before the message retries on the next tick and sends once", async (t) => {
+  const c = core(WATCH_SETTINGS);
+  fastWatch(t, c);
+  await armed(c);
+  c.state.failWatchGets = 1;
+  endSession(c);
+  await until(() => c.sendCalls.length === 1);
+  await pause(150);
+  assert.equal(c.state.failWatchGets, 0);
+  assert.equal(c.sendCalls.length, 1);
+  assert.deepEqual(c.sendCalls[0].watchKeys, []);
+  assert.equal(c.logs.filter((l) => l.level === "warn").length, 1);
+  assert.deepEqual(watchKeys(c), []);
+});
+
+test("a failing startup cleanup does not skip watch resumption", async (t) => {
+  const c = core(WATCH_SETTINGS);
+  fastWatch(t, c);
+  c.state.failAuthList = 1;
+  seedWatch(c);
+  endSeeded(c);
+  await c.load();
+  await until(() => c.sendCalls.length === 1, 6000);
+  await pause(150);
+  assert.equal(c.sendCalls.length, 1);
+});
+
 // ------------------------------------------------ the completion never runs
 
 const COMPLETION = "```sh\nsleep 9\n```\n\n```output\n!id\n[Bang Shell, earlier run: finished; exit 0; full output: bb terminal output --plain --tail-bytes 20000 term-1]\n```";
@@ -2135,6 +2195,29 @@ for (const requireRunAction of [true, false]) {
     }
     await pause(100);
     assert.deepEqual(c.created, []);
+    assert.deepEqual([...c.kvStore.keys()].filter((k) => /^(auth|job|row):/.test(k)), []);
+  });
+}
+
+const postedCases: [string, Record<string, unknown>, string][] = [
+  ["gated mode", { ...WATCH_SETTINGS, requireRunAction: true }, "!"],
+  ["legacy mode", { ...WATCH_SETTINGS, requireRunAction: false }, "!"],
+  ["legacy mode with a custom prefix", { ...WATCH_SETTINGS, requireRunAction: false, prefix: ">>" }, ">>"],
+];
+for (const [name, settings, prefix] of postedCases) {
+  test(`the completion the plugin actually posted passes the hook and runs nothing (${name})`, async (t) => {
+    const c = core(settings);
+    fastWatch(t, c);
+    await armed(c, `echo CMD_MARK_7f3`);
+    endSession(c);
+    await until(() => c.sendCalls.length === 1);
+    const posted = sentText(c);
+    const created = [...c.created];
+    for (const text of [posted, `${prefix}id\n${posted}`]) {
+      assert.equal((await c.ask(text, { originPluginId: PLUGIN })).action, "proceed");
+    }
+    await pause(100);
+    assert.deepEqual(c.created, created);
     assert.deepEqual([...c.kvStore.keys()].filter((k) => /^(auth|job|row):/.test(k)), []);
   });
 }

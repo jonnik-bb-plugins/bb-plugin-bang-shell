@@ -83,8 +83,8 @@ last `outputTailChars` characters of its output and a note such as
 `[Bang Shell, earlier run: finished; exit 0; full output: <read command>]`
 (`exit ?` when the exit code is unknown). If the terminal went away without a
 process exit, the note reads `[Bang Shell, earlier run: lost the terminal
-before the command finished; output so far: <read command>]`. The finished
-terminal is then closed; its output stays readable by id, and
+before the command finished; output so far: <read command>]`. After a process exit
+the finished terminal is closed (never after the lost-terminal note); its output stays readable by id, and
 `bb terminal wait <id> --timeout <dur>` waits for it. A terminal that has
 exited is missing from `bb terminal list`; that does not mean its output is
 lost. The same note, without the "posts the final output" clause, ends a

@@ -892,10 +892,19 @@ export default async function plugin(bb: BbPluginApi) {
 
   /** Polls one watch record until its terminal ends, a rule drops it, or the plugin reloads. */
   async function watchLoop(jobId: string): Promise<void> {
-    await sleep(WATCH_TIMING.pollMs);
-    if (disposed) return;
-    const record = await kv.get<WatchRecord>(watchKey(jobId));
+    let record: WatchRecord | undefined;
+    for (;;) {
+      await sleep(WATCH_TIMING.pollMs);
+      if (disposed) return;
+      try {
+        record = await kv.get<WatchRecord>(watchKey(jobId));
+        break;
+      } catch (error) {
+        bb.log.warn(`could not read a terminal watch (${errorKind(error)})`);
+      }
+    }
     if (disposed || !record) return;
+    const watched = record;
     // Every await below is followed by a `disposed` check: the live instance owns the record.
     const drop = async (why: string): Promise<boolean> => {
       try {
@@ -904,17 +913,17 @@ export default async function plugin(bb: BbPluginApi) {
         bb.log.warn(`could not drop a terminal watch (${errorKind(error)})`);
         return false;
       }
-      bb.log.info(`terminal watch in ${record.threadId} ended: ${why}`);
+      bb.log.info(`terminal watch in ${watched.threadId} ended: ${why}`);
       return true;
     };
     for (;;) {
-      if (Date.now() > record.createdAt + JOB_TTL_MS) {
+      if (Date.now() > watched.createdAt + JOB_TTL_MS) {
         if (await drop("expired")) return;
       } else {
         let session: { status?: string; closeReason?: string | null; exitCode?: number | null; lastUserInputAt?: unknown } | undefined;
         let notFound = false;
         try {
-          session = await bb.sdk.terminals.get({ terminalId: record.terminalId });
+          session = await bb.sdk.terminals.get({ terminalId: watched.terminalId });
         } catch (error) {
           notFound = isNotFound(error);
         }
@@ -928,7 +937,7 @@ export default async function plugin(bb: BbPluginApi) {
           } else if (session.lastUserInputAt !== null) {
             if (await drop("input in the terminal")) return;
           } else if (session.status === "exited") {
-            if (await deliver(record, reason === "process-exit", session.exitCode ?? null)) return;
+            if (await deliver(watched, reason === "process-exit", session.exitCode ?? null)) return;
           }
         }
       }
@@ -950,16 +959,17 @@ export default async function plugin(bb: BbPluginApi) {
       // The message still goes out, with an empty tail.
     }
     if (disposed) return true;
-    if (Date.now() > record.createdAt + JOB_TTL_MS) {
-      await kv.delete(watchKey(jobId)).catch(() => {});
-      return true;
-    }
-    if (!(await kv.get(watchKey(jobId)))) return true;
-    if (disposed) return true;
     try {
+      if (Date.now() > record.createdAt + JOB_TTL_MS) {
+        await kv.delete(watchKey(jobId));
+        return true;
+      }
+      if (!(await kv.get(watchKey(jobId)))) return true;
+      if (disposed) return true;
       await kv.delete(watchKey(jobId));
     } catch (error) {
-      bb.log.warn(`could not delete a terminal watch before its message (${errorKind(error)})`);
+      // The next tick retries; the record's age still bounds it.
+      bb.log.warn(`could not update a terminal watch before its message (${errorKind(error)})`);
       return false;
     }
     // From here the watch is gone: at most once, never retried.
@@ -995,10 +1005,12 @@ export default async function plugin(bb: BbPluginApi) {
     }
     // A reloaded plugin leaves the keys to the live instance.
     if (disposed) return;
-    if (watch) await kv.set(watchKey(id), watch);
+    if (watch) {
+      await kv.set(watchKey(id), watch);
+      ensureWatch(id);
+    }
     await kv.delete(jobKey(id));
     await kv.delete(rowKey(entry.id));
-    if (watch) ensureWatch(id);
   }
 
   bb.events.on("message.queued", ({ entry }) => void onQueued(entry).catch(() => {}));
@@ -1117,11 +1129,15 @@ export default async function plugin(bb: BbPluginApi) {
 
   // Drop expired records, then ask core to re-decide rows held across a reload.
   void (async () => {
-    for (const key of await kv.list(AUTH_PREFIX)) await loadAuth(key);
-    for (const key of await kv.list(JOB_PREFIX)) await loadJob(key.slice(JOB_PREFIX.length));
-    for (const key of await kv.list(ROW_PREFIX)) {
-      const id = await kv.get<string>(key);
-      if (!id || !(await kv.get(jobKey(id)))) await kv.delete(key);
+    try {
+      for (const key of await kv.list(AUTH_PREFIX)) await loadAuth(key);
+      for (const key of await kv.list(JOB_PREFIX)) await loadJob(key.slice(JOB_PREFIX.length));
+      for (const key of await kv.list(ROW_PREFIX)) {
+        const id = await kv.get<string>(key);
+        if (!id || !(await kv.get(jobKey(id)))) await kv.delete(key);
+      }
+    } catch (error) {
+      bb.log.warn(`startup cleanup failed (${errorKind(error)})`);
     }
     await sleep(1000);
     if (disposed) return;
