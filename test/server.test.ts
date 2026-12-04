@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { afterEach, test } from "node:test";
+import { afterEach, test, type TestContext } from "node:test";
+import { inspect } from "node:util";
 import plugin, {
   appendBounded,
   authKey,
@@ -8,6 +9,7 @@ import plugin, {
   isOwnSubmission,
   MAX_COMMAND_CHARS,
   NO_PAGER_PREFIX,
+  WATCH_TIMING,
   messageText,
   normalizePrefix,
   parseBangCommand,
@@ -326,6 +328,7 @@ function core(settings: Record<string, unknown> = {}, kvDelayMs = 0) {
   const sessions = new Map<string, Session | "missing" | "transient">();
   const defaultSession = (): Session => ({ status: "running", closeReason: null, exitCode: null, lastUserInputAt: null });
   const sendCalls: Sent[] = [];
+  const getCalls: string[] = [];
   const logs: { level: string; args: unknown[] }[] = [];
   const commandReads: { terminalId: string; sinceSeq?: number; tailBytes?: number }[] = [];
   const inputTargets: string[] = [];
@@ -412,6 +415,7 @@ function core(settings: Record<string, unknown> = {}, kvDelayMs = 0) {
             if (shell.missing) throw notFound();
             return { status: shell.status };
           }
+          getCalls.push(terminalId);
           await takeHold("get");
           const session = sessions.get(terminalId);
           if (session === "missing") throw notFound();
@@ -517,6 +521,7 @@ function core(settings: Record<string, unknown> = {}, kvDelayMs = 0) {
     fake,
     sessions,
     sendCalls,
+    getCalls,
     logs,
     commandReads,
     inputTargets,
@@ -1747,4 +1752,253 @@ test("two rows dispatched together: only the unedited one arms", async () => {
   await pause(150);
   assert.equal(watchKeys(c).length, 1);
   assert.equal((c.kvStore.get(watchKeys(c)[0]) as { command: string }).command, "sleep 1");
+});
+
+// ------------------------------------------------ the watch loop and delivery
+
+const ORIGINAL_POLL_MS = WATCH_TIMING.pollMs;
+
+/** Shrinks the poll interval for a test; its cleanup restores it and runs the checks every watch test shares. */
+function fastWatch(t: TestContext, c: Core, ms = 20) {
+  WATCH_TIMING.pollMs = ms;
+  t.after(() => {
+    WATCH_TIMING.pollMs = ORIGINAL_POLL_MS;
+    for (const id of c.inputTargets) assert.ok(c.fake.map.has(id), `input written to command terminal ${id}`);
+    for (const line of c.logs) {
+      const text = line.args.map((a) => inspect(a)).join(" ");
+      assert.ok(!text.includes("CMD_MARK_7f3") && !text.includes("OUT_MARK_9c1"), `log line leaks: ${text}`);
+    }
+  });
+}
+
+async function armed(c: Core, command = "echo CMD_MARK_7f3") {
+  c.state.output = "OUT_MARK_9c1\r\n";
+  const row = await stillRunning(c, command);
+  c.sendNow(row);
+  await until(() => watchKeys(c).length === 1);
+  return row;
+}
+
+const endSession = (c: Core, patch: Record<string, unknown> = {}) =>
+  c.session("term-1", { status: "exited", closeReason: "process-exit", exitCode: 0, ...patch });
+const sentText = (c: Core, i = 0) => (c.sendCalls[i].input as { text: string }[])[0].text;
+const READ = "bb terminal output --plain --tail-bytes 20000 term-1";
+
+test("a watched run posts one completion with the tail and exit 0, then closes the terminal", async (t) => {
+  const c = core(WATCH_SETTINGS);
+  fastWatch(t, c);
+  await armed(c);
+  endSession(c);
+  await until(() => c.closed.length === 1);
+  assert.equal(c.sendCalls.length, 1);
+  const call = c.sendCalls[0];
+  assert.equal(call.mode, "queue-if-active");
+  assert.equal(call.threadId, "thr_1");
+  assert.deepEqual(call.watchKeys, []);
+  const text = sentText(c);
+  assert.ok(text.startsWith("```sh\necho CMD_MARK_7f3\n```"));
+  assert.ok(text.includes("OUT_MARK_9c1"));
+  assert.ok(text.includes(`[Bang Shell, earlier run: finished; exit 0; full output: ${READ}]`));
+  assert.deepEqual(c.closed, ["term-1"]);
+  assert.deepEqual(watchKeys(c), []);
+});
+
+test("exit code 3 is stated", async (t) => {
+  const c = core(WATCH_SETTINGS);
+  fastWatch(t, c);
+  await armed(c);
+  endSession(c, { exitCode: 3 });
+  await until(() => c.sendCalls.length === 1);
+  assert.ok(sentText(c).includes("finished; exit 3;"));
+});
+
+test("the completion is not sent before the row is dispatched", async (t) => {
+  const c = core(WATCH_SETTINGS);
+  fastWatch(t, c);
+  const row = await stillRunning(c, "echo CMD_MARK_7f3");
+  endSession(c);
+  await pause(200);
+  assert.equal(c.sendCalls.length, 0);
+  c.sendNow(row);
+  await until(() => c.sendCalls.length === 1);
+});
+
+const SILENT: [string, Record<string, unknown>][] = [
+  ["thread-archived", { status: "exited", closeReason: "thread-archived" }],
+  ["thread-deleted", { status: "exited", closeReason: "thread-deleted" }],
+  ["environment-destroyed", { status: "disconnected", closeReason: "environment-destroyed" }],
+  ["user", { status: "exited", closeReason: "user" }],
+];
+for (const [name, patch] of SILENT) {
+  test(`closeReason ${name} ends the watch silently`, async (t) => {
+    const c = core(WATCH_SETTINGS);
+    fastWatch(t, c);
+    await armed(c);
+    c.session("term-1", patch);
+    await until(() => watchKeys(c).length === 0);
+    await pause(100);
+    assert.equal(c.sendCalls.length, 0);
+    assert.deepEqual(c.closed, []);
+  });
+}
+
+test("not found ends the watch silently", async (t) => {
+  const c = core(WATCH_SETTINGS);
+  fastWatch(t, c);
+  await armed(c);
+  c.session("term-1", "missing");
+  await until(() => watchKeys(c).length === 0);
+  await pause(100);
+  assert.equal(c.sendCalls.length, 0);
+  assert.deepEqual(c.closed, []);
+});
+
+for (const closeReason of [null, "daemon-disconnect", "open-timeout"]) {
+  test(`exited with closeReason ${closeReason} posts the lost note without closing`, async (t) => {
+    const c = core(WATCH_SETTINGS);
+    fastWatch(t, c);
+    await armed(c);
+    endSession(c, { closeReason, exitCode: null });
+    await until(() => c.sendCalls.length === 1);
+    assert.ok(sentText(c).includes(`[Bang Shell, earlier run: lost the terminal before the command finished; output so far: ${READ}]`));
+    await pause(100);
+    assert.deepEqual(c.closed, []);
+    assert.deepEqual(watchKeys(c), []);
+  });
+}
+
+test("disconnected keeps polling, then one message on exit", async (t) => {
+  const c = core(WATCH_SETTINGS);
+  fastWatch(t, c);
+  await armed(c);
+  c.session("term-1", { status: "disconnected" });
+  await pause(150);
+  assert.equal(c.sendCalls.length, 0);
+  assert.deepEqual(c.closed, []);
+  assert.equal(watchKeys(c).length, 1);
+  endSession(c);
+  await until(() => c.sendCalls.length === 1);
+  await pause(100);
+  assert.equal(c.sendCalls.length, 1);
+});
+
+test("input while armed suppresses the completion", async (t) => {
+  const c = core(WATCH_SETTINGS);
+  fastWatch(t, c);
+  await armed(c);
+  c.session("term-1", { lastUserInputAt: Date.now() });
+  await until(() => watchKeys(c).length === 0);
+  endSession(c);
+  await pause(150);
+  assert.equal(c.sendCalls.length, 0);
+  assert.deepEqual(c.closed, []);
+});
+
+test("input while the row is held suppresses the completion", async (t) => {
+  const c = core(WATCH_SETTINGS);
+  fastWatch(t, c);
+  const row = await stillRunning(c, "echo CMD_MARK_7f3");
+  c.session("term-1", { lastUserInputAt: Date.now(), status: "exited", closeReason: "process-exit", exitCode: 0 });
+  c.sendNow(row);
+  await pause(250);
+  assert.equal(c.sendCalls.length, 0);
+  assert.deepEqual(watchKeys(c), []);
+  assert.deepEqual(c.closed, []);
+});
+
+test("input before the note drops the watch on its first tick", async (t) => {
+  const c = core(WATCH_SETTINGS);
+  fastWatch(t, c);
+  c.session("term-1", { lastUserInputAt: Date.now() });
+  const row = await stillRunning(c, "echo CMD_MARK_7f3");
+  c.sendNow(row);
+  await pause(250);
+  assert.equal(c.sendCalls.length, 0);
+  assert.deepEqual(watchKeys(c), []);
+  assert.deepEqual(c.closed, []);
+});
+
+test("a session without lastUserInputAt that exits sends nothing", async (t) => {
+  const c = core(WATCH_SETTINGS);
+  fastWatch(t, c);
+  await armed(c);
+  endSession(c, { lastUserInputAt: undefined });
+  await until(() => watchKeys(c).length === 0);
+  await pause(100);
+  assert.equal(c.sendCalls.length, 0);
+  assert.deepEqual(c.closed, []);
+});
+
+for (const mode of ["reject", "accept-then-reject"] as const) {
+  test(`a send that ends in ${mode} is not retried`, async (t) => {
+    const c = core(WATCH_SETTINGS);
+    fastWatch(t, c);
+    await armed(c);
+    c.state.sendMode = mode;
+    endSession(c);
+    await until(() => c.sendCalls.length === 1);
+    await pause(150);
+    assert.equal(c.sendCalls.length, 1);
+    assert.deepEqual(watchKeys(c), []);
+    assert.equal(c.logs.filter((l) => l.level === "warn").length, 1);
+  });
+}
+
+test("a failed watch delete never sends while the record exists", async (t) => {
+  const c = core(WATCH_SETTINGS);
+  fastWatch(t, c);
+  await armed(c);
+  c.state.failDeletes = 1;
+  endSession(c);
+  await until(() => c.sendCalls.length === 1);
+  await until(() => c.closed.length === 1);
+  assert.equal(c.state.failDeletes, 0);
+  assert.deepEqual(c.sendCalls[0].watchKeys, []);
+  assert.equal(c.logs.filter((l) => l.level === "warn").length, 1);
+  assert.deepEqual(c.closed, ["term-1"]);
+  assert.deepEqual(watchKeys(c), []);
+});
+
+test("an output read error still sends, with an empty tail", async (t) => {
+  const c = core(WATCH_SETTINGS);
+  fastWatch(t, c);
+  await armed(c);
+  c.state.failCommandOutputs = 1;
+  endSession(c);
+  await until(() => c.sendCalls.length === 1);
+  const text = sentText(c);
+  assert.ok(!text.includes("OUT_MARK_9c1"));
+  assert.ok(text.endsWith(`\`\`\`output\n[Bang Shell, earlier run: finished; exit 0; full output: ${READ}]\n\`\`\``));
+});
+
+test("a long output sends only the cleaned tail", async (t) => {
+  const c = core({ ...WATCH_SETTINGS, outputTailChars: 20 });
+  fastWatch(t, c);
+  c.state.output = `DISCARD_MARK_1${"x".repeat(100)}\r\n`;
+  const row = await stillRunning(c, "echo CMD_MARK_7f3");
+  c.sendNow(row);
+  await until(() => watchKeys(c).length === 1);
+  endSession(c);
+  await until(() => c.sendCalls.length === 1);
+  const text = sentText(c);
+  assert.ok(text.includes(`…\n${"x".repeat(20)}\n[Bang Shell`));
+  assert.ok(!text.includes("DISCARD_MARK_1"));
+  assert.ok(c.commandReads.some((r) => r.tailBytes === 20 * 4 + 4096));
+});
+
+test("the loop polls at WATCH_TIMING.pollMs", async (t) => {
+  for (const path of ["running", "transient"] as const) {
+    const c = core(WATCH_SETTINGS);
+    fastWatch(t, c, 50);
+    await armed(c);
+    const before = c.getCalls.length;
+    if (path === "transient") c.session("term-1", "transient");
+    const start = Date.now();
+    await pause(500);
+    const window = Date.now() - start;
+    const calls = c.getCalls.length - before;
+    assert.ok(calls <= window / 50 + 2, `${path}: ${calls} gets in ${window} ms`);
+    assert.ok(calls >= 2, `${path}: ${calls} gets`);
+    c.reload();
+  }
 });

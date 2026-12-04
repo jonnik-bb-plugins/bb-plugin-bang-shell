@@ -53,7 +53,11 @@ const SETUP_WAIT_MS = 5000;
 const START_SEEN_WAIT_MS = 3000;
 /** Scrollback read to tell whether the shell is idle; more output than this since the last mark counts as busy. */
 const TAIL_BYTES = 65_536;
-const JOB_TTL_MS = 24 * 60 * 60 * 1000;
+export const JOB_TTL_MS = 24 * 60 * 60 * 1000;
+/** Spacing of the terminal watch; an object so tests can shrink it. */
+export const WATCH_TIMING = { pollMs: 2000 };
+/** Why a terminal ended without anyone wanting a completion message. */
+const SILENT_CLOSE_REASONS = new Set(["thread-archived", "thread-deleted", "environment-destroyed", "user"]);
 /** An authorization no queued row picked up within this time was refused by core or another plugin. */
 const AUTHORIZED_TTL_MS = 60 * 1000;
 const MAX_REWRITE_ATTEMPTS = 5;
@@ -881,6 +885,99 @@ export default async function plugin(bb: BbPluginApi) {
   function ensureWatch(jobId: string): void {
     if (watching.has(jobId) || disposed) return;
     watching.add(jobId);
+    void watchLoop(jobId)
+      .catch((error) => bb.log.warn(`terminal watch stopped (${errorKind(error)})`))
+      .finally(() => watching.delete(jobId));
+  }
+
+  /** Polls one watch record until its terminal ends, a rule drops it, or the plugin reloads. */
+  async function watchLoop(jobId: string): Promise<void> {
+    await sleep(WATCH_TIMING.pollMs);
+    if (disposed) return;
+    const record = await kv.get<WatchRecord>(watchKey(jobId));
+    if (disposed || !record) return;
+    // Every await below is followed by a `disposed` check: the live instance owns the record.
+    const drop = async (why: string): Promise<boolean> => {
+      try {
+        await kv.delete(watchKey(jobId));
+      } catch (error) {
+        bb.log.warn(`could not drop a terminal watch (${errorKind(error)})`);
+        return false;
+      }
+      bb.log.info(`terminal watch in ${record.threadId} ended: ${why}`);
+      return true;
+    };
+    for (;;) {
+      if (Date.now() > record.createdAt + JOB_TTL_MS) {
+        if (await drop("expired")) return;
+      } else {
+        let session: { status?: string; closeReason?: string | null; exitCode?: number | null; lastUserInputAt?: unknown } | undefined;
+        let notFound = false;
+        try {
+          session = await bb.sdk.terminals.get({ terminalId: record.terminalId });
+        } catch (error) {
+          notFound = isNotFound(error);
+        }
+        if (disposed) return;
+        if (notFound) {
+          if (await drop("terminal not found")) return;
+        } else if (session) {
+          const reason = session.closeReason ?? null;
+          if (reason !== null && SILENT_CLOSE_REASONS.has(reason)) {
+            if (await drop("terminal closed")) return;
+          } else if (session.lastUserInputAt !== null) {
+            if (await drop("input in the terminal")) return;
+          } else if (session.status === "exited") {
+            if (await deliver(record, reason === "process-exit", session.exitCode ?? null)) return;
+          }
+        }
+      }
+      if (disposed) return;
+      await sleep(WATCH_TIMING.pollMs);
+      if (disposed) return;
+    }
+  }
+
+  /** Posts the completion once; true when the watch is over, false to try again on the next tick. */
+  async function deliver(record: WatchRecord, processExit: boolean, exitCode: number | null): Promise<boolean> {
+    const { terminalId, jobId } = record;
+    let raw = "";
+    try {
+      const out = await bb.sdk.terminals.output({ terminalId, tailBytes: rawBufferChars });
+      const decoder = new TextDecoder();
+      raw = out.chunks.map((c) => decoder.decode(Buffer.from(c.dataBase64, "base64"), { stream: true })).join("");
+    } catch {
+      // The message still goes out, with an empty tail.
+    }
+    if (disposed) return true;
+    if (Date.now() > record.createdAt + JOB_TTL_MS) {
+      await kv.delete(watchKey(jobId)).catch(() => {});
+      return true;
+    }
+    if (!(await kv.get(watchKey(jobId)))) return true;
+    if (disposed) return true;
+    try {
+      await kv.delete(watchKey(jobId));
+    } catch (error) {
+      bb.log.warn(`could not delete a terminal watch before its message (${errorKind(error)})`);
+      return false;
+    }
+    // From here the watch is gone: at most once, never retried.
+    if (disposed) return true;
+    const text = formatShellMessage(record.command, tail(cleanTerminalOutput(raw), config.outputTailChars), {
+      kind: "finished",
+      exitCode,
+      lost: !processExit,
+      terminalId,
+    });
+    try {
+      await bb.sdk.threads.send({ threadId: record.threadId, input: [{ type: "text", text }] as never, mode: "queue-if-active" });
+    } catch (error) {
+      bb.log.warn(`could not post a command completion in ${record.threadId} (${errorKind(error)})`);
+      return true;
+    }
+    if (processExit) await bb.sdk.terminals.close({ terminalId, mode: "force" }).catch(() => {});
+    return true;
   }
 
   /** The held row left the queue: cancelled, sent by hand, or sent after its rewrite. */
