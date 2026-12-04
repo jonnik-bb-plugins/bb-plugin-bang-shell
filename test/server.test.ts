@@ -2121,3 +2121,53 @@ test("a failing recheck does not skip watch resumption", async (t) => {
   await pause(150);
   assert.equal(c.sendCalls.length, 1);
 });
+
+// ------------------------------------------------ the completion never runs
+
+const COMPLETION = "```sh\nsleep 9\n```\n\n```output\n!id\n[Bang Shell, earlier run: finished; exit 0; full output: bb terminal output --plain --tail-bytes 20000 term-1]\n```";
+
+for (const requireRunAction of [true, false]) {
+  test(`a plugin-originated completion passes the hook and runs nothing (requireRunAction ${requireRunAction})`, async () => {
+    const c = core({ requireRunAction });
+    await c.load();
+    for (const text of [COMPLETION, `!id\n${COMPLETION}`]) {
+      assert.equal((await c.ask(text, { originPluginId: PLUGIN })).action, "proceed");
+    }
+    await pause(100);
+    assert.deepEqual(c.created, []);
+    assert.deepEqual([...c.kvStore.keys()].filter((k) => /^(auth|job|row):/.test(k)), []);
+  });
+}
+
+test("a completion row grouped behind a bound still-held row is held with it", async () => {
+  const c = core({ pollIntervalMs: 50, waitSeconds: 60 });
+  c.state.terminalStatus = "running";
+  await c.load();
+  const { row } = await c.send("sleep 9", OWN);
+  await pause(100);
+  const completion = c.queueRow(COMPLETION, { originPluginId: PLUGIN, waitingOn: null });
+  assert.equal((await c.reask(row!, [row!, completion])).action, "wait");
+});
+
+test("a mixed group holding a legacy !cmd row proceeds and runs nothing", async () => {
+  const c = core({ requireRunAction: false });
+  await c.load();
+  assert.equal((await c.ask(`!id\n${COMPLETION}`, { originPluginId: "mixed" })).action, "proceed");
+  await pause(100);
+  assert.deepEqual(c.created, []);
+  assert.equal(c.kvStore.size, 0);
+});
+
+test("a thread-shell run past threadShellWaitSeconds names its terminal and gets no watch", async (t) => {
+  const c = core({ pollIntervalMs: 50, waitSeconds: 60, threadShellWaitSeconds: 0 });
+  fastWatch(t, c);
+  c.state.firstProgram = { output: "", exit: 0, hold: true };
+  await c.load();
+  const { row } = await c.send("sleep 99", SHELL);
+  await c.drive(row!, () => c.sent.length === 1);
+  assert.match(c.sent[0], new RegExp(`still running in terminal tab "Thread shell" \\(${c.shells[0].id}\\); output so far; read it now with: bb terminal output --plain --tail-bytes 20000 ${c.shells[0].id}\\]`));
+  assert.doesNotMatch(c.sent[0], /posts the final output/);
+  await pause(200);
+  assert.deepEqual(watchKeys(c), []);
+  assert.equal(c.sendCalls.length, 0);
+});
