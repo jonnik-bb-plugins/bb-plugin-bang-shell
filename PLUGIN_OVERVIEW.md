@@ -22,6 +22,11 @@ what the command prints: the output goes to the agent.
 - The message waits in the queue while the command runs. It then goes to the
   agent as two blocks, the command and its output (with the exit code when it
   is not zero), so the next answer starts from the real result.
+- A command still running at the wait limit is sent with its terminal id and
+  a read command (`bb terminal output --plain --tail-bytes 20000 <id>`). Bang
+  Shell then watches that terminal and posts one more message with the output
+  tail and exit code when it exits, unless you typed into it, edited or
+  cancelled the message, or closed the tab. Thread shell runs are not watched.
 - A recognizable input prompt or choice opens the command's Terminal tab
   automatically, extending the wait to give you time to answer; the queued
   card then reads "Waiting for your input…". Without a

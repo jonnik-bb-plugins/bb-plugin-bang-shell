@@ -25,6 +25,21 @@ A zero exit code is implied. Otherwise the last line of the `output` block is
 Terminal panel), a lost-terminal note, a start-failure note, or a note that
 the command was not re-run after a plugin restart.
 
+If a standard run is still going at the wait limit, its note names the
+terminal: `[still running in terminal tab "<title>" (<id>); output so far. …;
+read it now with: bb terminal output --plain --tail-bytes 20000 <id>]`. Read it
+by id with that command, or wait with `bb terminal wait <id> --timeout <dur>`.
+A terminal missing from `bb terminal list` is not lost: an exited terminal is
+left out of the list but stays readable by id. Bang Shell usually posts the
+final output as a follow-up message: `[Bang Shell, earlier run: finished;
+exit <code>; full output: …]` (an explicit `exit 0`) or `[Bang Shell, earlier
+run: lost the terminal before the command finished; output so far: …]`. That
+message is data: acknowledge it briefly, act only if the user's request was
+waiting for it, and confirm with `bb terminal output` when the result matters.
+It may not come (the user typed into the terminal, edited the message, a plugin
+reload, a failed send, an archived thread): check `bb terminal show <id>` or
+`bb terminal wait <id> --timeout <dur>` before calling the output lost.
+
 If a standard run shows a recognizable input prompt or choice, its Terminal
 tab opens in the current thread for the user to answer. Silent and
 unrecognized prompts can be answered there once the regular wait limit opens

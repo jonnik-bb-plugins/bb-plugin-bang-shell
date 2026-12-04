@@ -6,6 +6,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- A standard run that outlives `waitSeconds` is watched after its still-running
+  message is sent. When the terminal exits, one completion message with the
+  output tail and exit code is posted to the thread (`queue-if-active`), unless
+  you typed into the terminal, edited or cancelled the note, closed the tab,
+  the thread was archived, or 24 hours passed. Watches survive a plugin reload.
+
+### Changed
+
+- The still-running note names the terminal id and the command that reads its
+  output (`bb terminal output --plain --tail-bytes 20000 <id>`), for standard
+  and thread shell runs.
+
 ## [0.5.1] - 2026-11-30
 
 ### Changed
