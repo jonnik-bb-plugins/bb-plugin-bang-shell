@@ -45,6 +45,7 @@ export const MAX_COMMAND_CHARS = 8000;
 const AUTH_PREFIX = "auth:";
 const JOB_PREFIX = "job:";
 const ROW_PREFIX = "row:";
+const WATCH_PREFIX = "watch:";
 const SHELL_PREFIX = "shell:";
 /** Bounds for one thread-shell start, each in ms; none is a setting. */
 const PROMPT_WAIT_MS = 3000;
@@ -52,7 +53,11 @@ const SETUP_WAIT_MS = 5000;
 const START_SEEN_WAIT_MS = 3000;
 /** Scrollback read to tell whether the shell is idle; more output than this since the last mark counts as busy. */
 const TAIL_BYTES = 65_536;
-const JOB_TTL_MS = 24 * 60 * 60 * 1000;
+export const JOB_TTL_MS = 24 * 60 * 60 * 1000;
+/** Spacing of the terminal watch; an object so tests can shrink it. */
+export const WATCH_TIMING = { pollMs: 2000 };
+/** Why a terminal ended without anyone wanting a completion message. */
+const SILENT_CLOSE_REASONS = new Set(["thread-archived", "thread-deleted", "environment-destroyed", "user"]);
 /** An authorization no queued row picked up within this time was refused by core or another plugin. */
 const AUTHORIZED_TTL_MS = 60 * 1000;
 const MAX_REWRITE_ATTEMPTS = 5;
@@ -184,7 +189,9 @@ function tail(text: string, maxChars: number): string {
 
 export type Outcome =
   | { kind: "exited"; exitCode: number | null }
-  | { kind: "running"; terminalTitle: string }
+  | { kind: "running"; terminalTitle: string; terminalId: string; watched: boolean }
+  /** A watched terminal ended: a process exit, or `lost` when the terminal went away first. */
+  | { kind: "finished"; exitCode: number | null; lost: boolean; terminalId: string }
   | { kind: "disconnected" }
   | { kind: "failed" }
   | { kind: "unknown" }
@@ -192,6 +199,10 @@ export type Outcome =
   | { kind: "unreachable" }
   | { kind: "unsupported" }
   | { kind: "uncertain" };
+
+function readCommand(terminalId: string): string {
+  return `bb terminal output --plain --tail-bytes 20000 ${terminalId}`;
+}
 
 /**
  * The message the agent receives: a `sh` block with the command, then an
@@ -205,7 +216,14 @@ export function formatShellMessage(command: string, output: string, outcome: Out
       if (outcome.exitCode !== 0) note = `[exit ${outcome.exitCode ?? "?"}]`;
       break;
     case "running":
-      note = `[still running in terminal tab "${outcome.terminalTitle}"; output so far]`;
+      note = outcome.watched
+        ? `[still running in terminal tab "${outcome.terminalTitle}" (${outcome.terminalId}); output so far. Bang Shell usually posts the final output when it exits (within 24 h); read it now with: ${readCommand(outcome.terminalId)}]`
+        : `[still running in terminal tab "${outcome.terminalTitle}" (${outcome.terminalId}); output so far; read it now with: ${readCommand(outcome.terminalId)}]`;
+      break;
+    case "finished":
+      note = outcome.lost
+        ? `[Bang Shell, earlier run: lost the terminal before the command finished; output so far: ${readCommand(outcome.terminalId)}]`
+        : `[Bang Shell, earlier run: finished; exit ${outcome.exitCode ?? "?"}; full output: ${readCommand(outcome.terminalId)}]`;
       break;
     case "disconnected":
       note = "[lost the terminal before the command finished]";
@@ -280,6 +298,17 @@ interface JobRecord extends Authorization {
   nonce?: string;
   /** Normal run: reveal once and preserve its input grace period across reloads. */
   revealedAt?: number;
+  /** A standard run reported "still running": its terminal is watched once the note is dispatched. */
+  watched?: true;
+}
+
+/** Armed once the unedited still-running note is dispatched; lives until the watch ends. */
+interface WatchRecord {
+  jobId: string;
+  threadId: string;
+  terminalId: string;
+  command: string;
+  createdAt: number;
 }
 
 const PROCEED: MessageDispatchHookDecision = { action: "proceed" };
@@ -506,7 +535,8 @@ export default async function plugin(bb: BbPluginApi) {
         }
       }
       if (!outcome && Date.now() >= deadline) {
-        outcome = { kind: "running", terminalTitle: job.terminalTitle };
+        outcome = { kind: "running", terminalTitle: job.terminalTitle, terminalId, watched: true };
+        job.watched = true;
       }
       if (outcome) {
         job.state = "done";
@@ -750,7 +780,7 @@ export default async function plugin(bb: BbPluginApi) {
         }
       }
       if (!outcome && Date.now() >= deadline) {
-        outcome = scan.started ? { kind: "running", terminalTitle: job.terminalTitle } : { kind: "uncertain" };
+        outcome = scan.started ? { kind: "running", terminalTitle: job.terminalTitle, terminalId, watched: false } : { kind: "uncertain" };
       }
       if (outcome) {
         job.state = "done";
@@ -848,18 +878,145 @@ export default async function plugin(bb: BbPluginApi) {
     }
   }
 
+  const watching = new Set<string>();
+  const watchKey = (jobId: string) => `${WATCH_PREFIX}${jobId}`;
+
+  /** At most one loop per watch record in this process. */
+  function ensureWatch(jobId: string): void {
+    if (watching.has(jobId) || disposed) return;
+    watching.add(jobId);
+    void watchLoop(jobId)
+      .catch((error) => bb.log.warn(`terminal watch stopped (${errorKind(error)})`))
+      .finally(() => watching.delete(jobId));
+  }
+
+  /** Polls one watch record until its terminal ends, a rule drops it, or the plugin reloads. */
+  async function watchLoop(jobId: string): Promise<void> {
+    let record: WatchRecord | undefined;
+    for (;;) {
+      await sleep(WATCH_TIMING.pollMs);
+      if (disposed) return;
+      try {
+        record = await kv.get<WatchRecord>(watchKey(jobId));
+        break;
+      } catch (error) {
+        bb.log.warn(`could not read a terminal watch (${errorKind(error)})`);
+      }
+    }
+    if (disposed || !record) return;
+    const watched = record;
+    // Every await below is followed by a `disposed` check: the live instance owns the record.
+    const drop = async (why: string): Promise<boolean> => {
+      try {
+        await kv.delete(watchKey(jobId));
+      } catch (error) {
+        bb.log.warn(`could not drop a terminal watch (${errorKind(error)})`);
+        return false;
+      }
+      bb.log.info(`terminal watch in ${watched.threadId} ended: ${why}`);
+      return true;
+    };
+    for (;;) {
+      if (Date.now() > watched.createdAt + JOB_TTL_MS) {
+        if (await drop("expired")) return;
+      } else {
+        let session: { status?: string; closeReason?: string | null; exitCode?: number | null; lastUserInputAt?: unknown } | undefined;
+        let notFound = false;
+        try {
+          session = await bb.sdk.terminals.get({ terminalId: watched.terminalId });
+        } catch (error) {
+          notFound = isNotFound(error);
+        }
+        if (disposed) return;
+        if (notFound) {
+          if (await drop("terminal not found")) return;
+        } else if (session) {
+          const reason = session.closeReason ?? null;
+          if (reason !== null && SILENT_CLOSE_REASONS.has(reason)) {
+            if (await drop("terminal closed")) return;
+          } else if (session.lastUserInputAt !== null) {
+            if (await drop("input in the terminal")) return;
+          } else if (session.status === "exited") {
+            if (await deliver(watched, reason === "process-exit", session.exitCode ?? null)) return;
+          }
+        }
+      }
+      if (disposed) return;
+      await sleep(WATCH_TIMING.pollMs);
+      if (disposed) return;
+    }
+  }
+
+  /** Posts the completion once; true when the watch is over, false to try again on the next tick. */
+  async function deliver(record: WatchRecord, processExit: boolean, exitCode: number | null): Promise<boolean> {
+    const { terminalId, jobId } = record;
+    let raw = "";
+    try {
+      const out = await bb.sdk.terminals.output({ terminalId, tailBytes: rawBufferChars });
+      const decoder = new TextDecoder();
+      raw = out.chunks.map((c) => decoder.decode(Buffer.from(c.dataBase64, "base64"), { stream: true })).join("");
+    } catch {
+      // The message still goes out, with an empty tail.
+    }
+    if (disposed) return true;
+    try {
+      if (Date.now() > record.createdAt + JOB_TTL_MS) {
+        await kv.delete(watchKey(jobId));
+        return true;
+      }
+      if (!(await kv.get(watchKey(jobId)))) return true;
+      if (disposed) return true;
+      await kv.delete(watchKey(jobId));
+    } catch (error) {
+      // The next tick retries; the record's age still bounds it.
+      bb.log.warn(`could not update a terminal watch before its message (${errorKind(error)})`);
+      return false;
+    }
+    // From here the watch is gone: at most once, never retried.
+    if (disposed) return true;
+    const text = formatShellMessage(record.command, tail(cleanTerminalOutput(raw), config.outputTailChars), {
+      kind: "finished",
+      exitCode,
+      lost: !processExit,
+      terminalId,
+    });
+    try {
+      await bb.sdk.threads.send({ threadId: record.threadId, input: [{ type: "text", text }] as never, mode: "queue-if-active" });
+    } catch (error) {
+      bb.log.warn(`could not post a command completion in ${record.threadId} (${errorKind(error)})`);
+      return true;
+    }
+    if (processExit) await bb.sdk.terminals.close({ terminalId, mode: "force" }).catch(() => {});
+    return true;
+  }
+
   /** The held row left the queue: cancelled, sent by hand, or sent after its rewrite. */
-  async function onRowGone(entry: ThreadQueuedMessage): Promise<void> {
+  async function onRowGone(entry: ThreadQueuedMessage, event: "dispatched" | "cancelled"): Promise<void> {
     const id = await kv.get<string>(rowKey(entry.id));
     if (!id) return;
     gone.add(id);
+    let watch: WatchRecord | undefined;
+    if (event === "dispatched") {
+      const job = await kv.get<JobRecord>(jobKey(id));
+      // The row's own text, unedited since the rewrite (not the group's text).
+      if (job?.watched && authKey(job.threadId, messageText(entry.content)) === authKey(job.threadId, job.message ?? "")) {
+        watch = { jobId: id, threadId: job.threadId, terminalId: job.terminalId as string, command: job.command, createdAt: job.createdAt };
+      }
+    }
+    // A reloaded plugin leaves the keys to the live instance.
+    if (disposed) return;
+    if (watch) {
+      await kv.set(watchKey(id), watch);
+      ensureWatch(id);
+    }
     await kv.delete(jobKey(id));
     await kv.delete(rowKey(entry.id));
   }
 
+  const rowGoneFailed = (error: unknown): void => bb.log.warn(`could not settle a released message row (${errorKind(error)})`);
   bb.events.on("message.queued", ({ entry }) => void onQueued(entry).catch(() => {}));
-  bb.events.on("message.cancelled", ({ entry }) => void onRowGone(entry).catch(() => {}));
-  bb.events.on("message.dispatched", ({ entry }) => void onRowGone(entry).catch(() => {}));
+  bb.events.on("message.cancelled", ({ entry }) => void onRowGone(entry, "cancelled").catch(rowGoneFailed));
+  bb.events.on("message.dispatched", ({ entry }) => void onRowGone(entry, "dispatched").catch(rowGoneFailed));
 
   function holdWait(reason: string, delayMs: number | null): MessageDispatchHookDecision {
     return { action: "wait", reason: reason.slice(0, 200), sendAt: delayMs === null ? null : Date.now() + delayMs };
@@ -973,13 +1130,31 @@ export default async function plugin(bb: BbPluginApi) {
 
   // Drop expired records, then ask core to re-decide rows held across a reload.
   void (async () => {
-    for (const key of await kv.list(AUTH_PREFIX)) await loadAuth(key);
-    for (const key of await kv.list(JOB_PREFIX)) await loadJob(key.slice(JOB_PREFIX.length));
-    for (const key of await kv.list(ROW_PREFIX)) {
-      const id = await kv.get<string>(key);
-      if (!id || !(await kv.get(jobKey(id)))) await kv.delete(key);
+    try {
+      for (const key of await kv.list(AUTH_PREFIX)) await loadAuth(key);
+      for (const key of await kv.list(JOB_PREFIX)) await loadJob(key.slice(JOB_PREFIX.length));
+      for (const key of await kv.list(ROW_PREFIX)) {
+        const id = await kv.get<string>(key);
+        if (!id || !(await kv.get(jobKey(id)))) await kv.delete(key);
+      }
+    } catch (error) {
+      bb.log.warn(`startup cleanup failed (${errorKind(error)})`);
     }
     await sleep(1000);
-    if (!disposed) await bb.experimental_hooks.recheck("message.dispatch");
+    if (disposed) return;
+    // Independent of the recheck below: a failure in one never skips the other.
+    try {
+      for (const key of await kv.list(WATCH_PREFIX)) {
+        try {
+          ensureWatch(key.slice(WATCH_PREFIX.length));
+        } catch (error) {
+          bb.log.warn(`could not resume a terminal watch (${errorKind(error)})`);
+        }
+      }
+    } catch (error) {
+      bb.log.warn(`could not list terminal watches (${errorKind(error)})`);
+    }
+    if (disposed) return;
+    await bb.experimental_hooks.recheck("message.dispatch");
   })().catch((error) => bb.log.warn(`startup maintenance failed (${errorKind(error)})`));
 }

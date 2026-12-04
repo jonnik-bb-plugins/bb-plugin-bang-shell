@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { afterEach, test, type TestContext } from "node:test";
+import { inspect } from "node:util";
 import plugin, {
   appendBounded,
   authKey,
@@ -7,7 +8,9 @@ import plugin, {
   formatShellMessage,
   isOwnSubmission,
   MAX_COMMAND_CHARS,
+  JOB_TTL_MS,
   NO_PAGER_PREFIX,
+  WATCH_TIMING,
   messageText,
   normalizePrefix,
   parseBangCommand,
@@ -67,6 +70,30 @@ test("formatShellMessage emits a command block and a labelled output block", () 
   assert.match(formatShellMessage("false", "", { kind: "exited", exitCode: 1 }), /```output\n\[exit 1\]\n```$/);
   assert.match(formatShellMessage("echo", "x ``` y", { kind: "exited", exitCode: 0 }), /````output\nx ``` y\n````$/);
   assert.match(formatShellMessage("a```b", "", { kind: "exited", exitCode: 0 }), /^````sh\na```b\n````$/);
+});
+
+test("formatShellMessage renders the watched and unwatched still-running notes", () => {
+  const read = "bb terminal output --plain --tail-bytes 20000 term_abc";
+  const watched = formatShellMessage("c", "o", { kind: "running", terminalTitle: "t", terminalId: "term_abc", watched: true });
+  assert.ok(
+    watched.endsWith(
+      `[still running in terminal tab "t" (term_abc); output so far. Bang Shell usually posts the final output when it exits (within 24 h); read it now with: ${read}]\n\`\`\``,
+    ),
+  );
+  const plain = formatShellMessage("c", "o", { kind: "running", terminalTitle: "t", terminalId: "term_abc", watched: false });
+  assert.ok(plain.endsWith(`[still running in terminal tab "t" (term_abc); output so far; read it now with: ${read}]\n\`\`\``));
+});
+
+test("formatShellMessage renders completion notes with an explicit exit code", () => {
+  const read = "bb terminal output --plain --tail-bytes 20000 term_abc";
+  const fin = (exitCode: number | null) => formatShellMessage("c", "o", { kind: "finished", exitCode, lost: false, terminalId: "term_abc" });
+  assert.ok(fin(0).includes(`[Bang Shell, earlier run: finished; exit 0; full output: ${read}]`));
+  assert.ok(fin(3).includes("finished; exit 3;"));
+  assert.ok(fin(null).includes("finished; exit ?;"));
+  const lost = formatShellMessage("c", "o", { kind: "finished", exitCode: null, lost: true, terminalId: "term_abc" });
+  assert.ok(lost.includes(`[Bang Shell, earlier run: lost the terminal before the command finished; output so far: ${read}]`));
+  const long = formatShellMessage("c", "x ```` y", { kind: "finished", exitCode: 0, lost: false, terminalId: "term_abc" });
+  assert.match(long, /`````output\nx ```` y\n/);
 });
 
 test("replaceText keeps attachments and drops the other text blocks", () => {
@@ -246,6 +273,17 @@ const OWN = { experimental_submission: { pluginId: PLUGIN, data: { bangShell: 1 
  * for the paths this plugin uses. Held rows are re-asked only when the plugin
  * schedules it (`sendAt`) or calls `recheck`, as in core.
  */
+type Session = { status: string; closeReason: string | null; exitCode: number | null; lastUserInputAt: number | null };
+type Hold = { enter: () => void; gate: Promise<void> };
+type Sent = { threadId: string; input: unknown; mode: string; watchKeys: string[] };
+
+/** Every core made during a test; `afterEach` reloads them so no watch loop outlives its test. */
+const liveCores: { reload(): void }[] = [];
+afterEach(() => {
+  for (const c of liveCores) c.reload();
+  liveCores.length = 0;
+});
+
 function core(settings: Record<string, unknown> = {}, kvDelayMs = 0) {
   const kvStore = new Map<string, unknown>();
   /** Reads of keys with these prefixes return the value as of the call, after a delay (once each). */
@@ -277,12 +315,45 @@ function core(settings: Record<string, unknown> = {}, kvDelayMs = 0) {
     rechecks: 0,
     outputCalls: 0,
     output: null as string | null,
+    /** The next N `terminals.output` calls on a command terminal throw. */
+    failCommandOutputs: 0,
+    /** The next N `kv.delete` calls on `watch:` keys throw. */
+    failDeletes: 0,
+    failWatchList: false,
+    /** The next N `kv.get` calls on `watch:` keys throw. */
+    failWatchGets: 0,
+    /** The next N `kv.list("auth:")` calls throw. */
+    failAuthList: 0,
+    failRecheck: false,
+    /** How `threads.send` ends: `accept-then-reject` records the call, then throws. */
+    sendMode: "resolve" as "resolve" | "reject" | "accept-then-reject" | "block",
+    /** Calls of `terminals.get` / `terminals.output` that a one-shot hold stopped. */
+    heldCalls: 0,
   };
+  const sessions = new Map<string, Session | "missing" | "transient">();
+  const defaultSession = (): Session => ({ status: "running", closeReason: null, exitCode: null, lastUserInputAt: null });
+  const sendCalls: Sent[] = [];
+  const getCalls: string[] = [];
+  const logs: { level: string; args: unknown[] }[] = [];
+  const commandReads: { terminalId: string; sinceSeq?: number; tailBytes?: number }[] = [];
+  const inputTargets: string[] = [];
+  const listCalls = { watch: 0 };
+  const holds = { get: null as Hold | null, output: null as Hold | null };
+  let sendGate: Promise<void> = Promise.resolve();
+  const log = (level: string) => (...args: unknown[]) => void logs.push({ level, args });
+  async function takeHold(kind: "get" | "output") {
+    const hold = holds[kind];
+    if (!hold) return;
+    holds[kind] = null;
+    state.heldCalls += 1;
+    hold.enter();
+    await hold.gate;
+  }
 
   const bb = {
     pluginId: PLUGIN,
     realtime: { publish: (channel: string, payload: unknown) => reveals.push({ channel, payload }) },
-    log: { info() {}, warn() {}, error() {}, debug() {} },
+    log: { info: log("info"), warn: log("warn"), error: log("error"), debug: log("debug") },
     settings: {
       define(descriptors: Record<string, { default?: unknown }>) {
         return {
@@ -295,6 +366,10 @@ function core(settings: Record<string, unknown> = {}, kvDelayMs = 0) {
     storage: {
       kv: {
         get: async (k: string) => {
+          if (state.failWatchGets > 0 && k.startsWith("watch:")) {
+            state.failWatchGets -= 1;
+            throw new Error("get failed");
+          }
           for (const [prefix, ms] of staleReads) {
             if (!k.startsWith(prefix)) continue;
             staleReads.delete(prefix);
@@ -309,8 +384,24 @@ function core(settings: Record<string, unknown> = {}, kvDelayMs = 0) {
           if (kvDelayMs) await pause(Math.random() * kvDelayMs);
           kvStore.set(k, structuredClone(v));
         },
-        delete: async (k: string) => void kvStore.delete(k),
-        list: async (p = "") => [...kvStore.keys()].filter((k) => k.startsWith(p)),
+        delete: async (k: string) => {
+          if (state.failDeletes > 0 && k.startsWith("watch:")) {
+            state.failDeletes -= 1;
+            throw new Error("delete failed");
+          }
+          kvStore.delete(k);
+        },
+        list: async (p = "") => {
+          if (p === "auth:" && state.failAuthList > 0) {
+            state.failAuthList -= 1;
+            throw new Error("list failed");
+          }
+          if (p === "watch:") {
+            listCalls.watch += 1;
+            if (state.failWatchList) throw new Error("list failed");
+          }
+          return [...kvStore.keys()].filter((k) => k.startsWith(p));
+        },
       },
     },
     events: { on: (name: string, fn: (p: { entry: Row }) => void) => void listeners.set(name, fn) },
@@ -318,6 +409,7 @@ function core(settings: Record<string, unknown> = {}, kvDelayMs = 0) {
       on: (_: string, fn: (ctx: unknown) => Promise<Decision>) => void (hook = fn),
       recheck: async () => {
         state.rechecks += 1;
+        if (state.failRecheck) throw new Error("recheck failed");
       },
     },
     sdk: {
@@ -331,10 +423,20 @@ function core(settings: Record<string, unknown> = {}, kvDelayMs = 0) {
           return { id: `term-${created.length}`, title: args.title };
         },
         get: async ({ terminalId }: { terminalId: string }) => {
-          if (fake.map.get(terminalId)!.missing) throw notFound();
-          return { status: fake.map.get(terminalId)!.status };
+          const shell = fake.map.get(terminalId);
+          if (shell) {
+            if (shell.missing) throw notFound();
+            return { status: shell.status };
+          }
+          getCalls.push(terminalId);
+          await takeHold("get");
+          const session = sessions.get(terminalId);
+          if (session === "missing") throw notFound();
+          if (session === "transient") throw new Error("transient");
+          return { id: terminalId, ...(session ?? defaultSession()) };
         },
         input: async ({ terminalId, dataBase64 }: { terminalId: string; dataBase64: string }) => {
+          inputTargets.push(terminalId);
           state.onInput?.();
           return fake.input(terminalId, dataBase64);
         },
@@ -347,6 +449,12 @@ function core(settings: Record<string, unknown> = {}, kvDelayMs = 0) {
             }
             state.shellReads.push({ sinceSeq, tailBytes });
             return fake.output(terminalId, sinceSeq, tailBytes);
+          }
+          await takeHold("output");
+          commandReads.push({ terminalId, sinceSeq, tailBytes });
+          if (state.failCommandOutputs > 0) {
+            state.failCommandOutputs -= 1;
+            throw new Error("output failed");
           }
           state.outputCalls += 1;
           if (state.terminalStatus === "throw") throw new Error("gone");
@@ -365,6 +473,12 @@ function core(settings: Record<string, unknown> = {}, kvDelayMs = 0) {
         close: async ({ terminalId }: { terminalId: string }) => void closed.push(terminalId),
       },
       threads: {
+        send: async (args: { threadId: string; input: unknown; mode: string }) => {
+          const watchKeys = [...kvStore.keys()].filter((k) => k.startsWith("watch:"));
+          sendCalls.push({ threadId: args.threadId, input: args.input, mode: args.mode, watchKeys });
+          if (state.sendMode === "reject" || state.sendMode === "accept-then-reject") throw new Error("send rejected");
+          if (state.sendMode === "block") await sendGate;
+        },
         queuedMessages: {
           list: async ({ threadId }: { threadId: string }) => structuredClone(rows.filter((r) => r.threadId === threadId)),
           update: async (args: { queuedMessageId: string; input: Row["content"]; expectedUpdatedAt: number }) => {
@@ -406,8 +520,44 @@ function core(settings: Record<string, unknown> = {}, kvDelayMs = 0) {
     emit("message.dispatched", row);
   }
 
+  /** One-shot hold on the next `terminals.get` or command-terminal `terminals.output`. */
+  function holdNext(kind: "get" | "output") {
+    let enter!: () => void;
+    let release!: () => void;
+    const entered = new Promise<void>((resolve) => (enter = resolve));
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    holds[kind] = { enter, gate };
+    return { entered, release };
+  }
+
   const api = {
     fake,
+    sessions,
+    sendCalls,
+    getCalls,
+    logs,
+    commandReads,
+    inputTargets,
+    listCalls,
+    holdNext,
+    /** Patch a command terminal's session; `undefined` removes a field; "missing"/"transient" make `get` throw. */
+    session(terminalId: string, patch: Partial<Record<keyof Session, unknown>> | "missing" | "transient") {
+      if (typeof patch === "string") return void sessions.set(terminalId, patch);
+      const base = sessions.get(terminalId);
+      const next: Record<string, unknown> = typeof base === "object" ? { ...base } : { ...defaultSession() };
+      for (const [k, v] of Object.entries(patch)) {
+        if (v === undefined) delete next[k];
+        else next[k] = v;
+      }
+      sessions.set(terminalId, next as Session);
+    },
+    /** Make `threads.send` wait; returns the release. */
+    blockSend() {
+      let release!: () => void;
+      sendGate = new Promise<void>((resolve) => (release = resolve));
+      state.sendMode = "block";
+      return release;
+    },
     /** The thread shell terminals, in creation order. */
     get shells() {
       return [...fake.map.values()];
@@ -509,6 +659,7 @@ function core(settings: Record<string, unknown> = {}, kvDelayMs = 0) {
       dispatchRow(row);
     },
   };
+  liveCores.push(api);
   return api;
 }
 
@@ -1496,4 +1647,616 @@ test("input prompt: colour codes around a prompt are stripped before matching", 
   c.state.terminalStatus = "exited";
   await c.drive(row!, () => c.sent.length === 1);
   assert.equal(c.reveals.length, 1);
+});
+
+// ------------------------------------------------------ watching a long run
+
+type Core = ReturnType<typeof core>;
+const watchKeys = (c: Core) => [...c.kvStore.keys()].filter((k) => k.startsWith("watch:"));
+
+async function until(check: () => boolean, ms = 4000) {
+  const end = Date.now() + ms;
+  while (!check()) {
+    if (Date.now() > end) throw new Error("timed out");
+    await pause(10);
+  }
+}
+
+/** A standard run past waitSeconds 0: its held row carries the still-running note, not yet dispatched. */
+async function stillRunning(c: Core, command = "sleep 9") {
+  c.state.terminalStatus = "running";
+  await c.load();
+  const { row } = await c.send(command, OWN);
+  await until(() => messageText(row!.content).includes("still running"));
+  return row!;
+}
+
+const WATCH_SETTINGS = { pollIntervalMs: 50, waitSeconds: 0 };
+
+test("a still-running run is watched only after its unedited row is dispatched", async () => {
+  const c = core(WATCH_SETTINGS);
+  const row = await stillRunning(c);
+  assert.deepEqual(watchKeys(c), []);
+  c.sendNow(row);
+  await until(() => watchKeys(c).length === 1);
+  const record = c.kvStore.get(watchKeys(c)[0]) as Record<string, unknown>;
+  assert.deepEqual(Object.keys(record).sort(), ["command", "createdAt", "jobId", "terminalId", "threadId"]);
+  assert.equal(record.terminalId, "term-1");
+  assert.equal(record.command, "sleep 9");
+  assert.equal(record.threadId, "thr_1");
+  assert.equal(watchKeys(c)[0], `watch:${record.jobId}`);
+  assert.deepEqual([...c.kvStore.keys()].filter((k) => k.startsWith("job:") || k.startsWith("row:")), []);
+});
+
+test("a cancelled still-running row creates no watch", async () => {
+  const c = core(WATCH_SETTINGS);
+  const row = await stillRunning(c);
+  c.cancel(row);
+  await pause(150);
+  assert.deepEqual(watchKeys(c), []);
+  assert.equal(c.kvStore.size, 0);
+});
+
+test("a row edited after its rewrite creates no watch", async () => {
+  const c = core(WATCH_SETTINGS);
+  const row = await stillRunning(c);
+  row.content = [{ type: "text", text: "edited by the user", mentions: [] }];
+  c.sendNow(row);
+  await pause(150);
+  assert.deepEqual(watchKeys(c), []);
+});
+
+test("a row sent by hand before its rewrite creates no watch", async () => {
+  const c = core(WATCH_SETTINGS);
+  c.state.failUpdates = 99;
+  c.state.terminalStatus = "running";
+  await c.load();
+  const { row } = await c.send("sleep 9", OWN);
+  await until(() => [...c.kvStore.entries()].some(([k, v]) => k.startsWith("job:") && (v as { watched?: boolean }).watched === true));
+  c.sendNow(row!);
+  await pause(150);
+  assert.deepEqual(watchKeys(c), []);
+});
+
+test("a run that finishes within waitSeconds creates no watch", async () => {
+  const c = core({ pollIntervalMs: 50 });
+  await c.load();
+  const { row } = await c.send("ls", OWN);
+  await c.drive(row!, () => c.sent.length === 1);
+  await pause(100);
+  assert.equal(c.sent.length, 1);
+  assert.deepEqual(watchKeys(c), []);
+});
+
+test("startup never builds a watch from a missing row", async () => {
+  const c = core(WATCH_SETTINGS);
+  const row = await stillRunning(c);
+  c.rows.splice(c.rows.indexOf(row), 1);
+  c.reload();
+  await c.load();
+  await pause(1200);
+  assert.deepEqual(watchKeys(c), []);
+});
+
+test("a disposed instance writes no watch", async () => {
+  const c = core(WATCH_SETTINGS);
+  const row = await stillRunning(c);
+  c.staleReads.set("job:", 300);
+  c.sendNow(row);
+  await pause(60);
+  c.reload();
+  await pause(450);
+  assert.deepEqual(watchKeys(c), []);
+  assert.ok([...c.kvStore.keys()].some((k) => k.startsWith("job:")));
+  assert.ok([...c.kvStore.keys()].some((k) => k.startsWith("row:")));
+});
+
+test("two rows dispatched together: only the unedited one arms", async () => {
+  const c = core(WATCH_SETTINGS);
+  c.state.terminalStatus = "running";
+  await c.load();
+  const a = (await c.send("sleep 1", OWN)).row!;
+  const b = (await c.send("sleep 2", OWN)).row!;
+  await until(() => [a, b].every((r) => messageText(r.content).includes("still running")));
+  b.content = [{ type: "text", text: "edited", mentions: [] }];
+  c.sendNow(a);
+  c.sendNow(b);
+  await until(() => watchKeys(c).length >= 1);
+  await pause(150);
+  assert.equal(watchKeys(c).length, 1);
+  assert.equal((c.kvStore.get(watchKeys(c)[0]) as { command: string }).command, "sleep 1");
+});
+
+// ------------------------------------------------ the watch loop and delivery
+
+const ORIGINAL_POLL_MS = WATCH_TIMING.pollMs;
+
+/** Shrinks the poll interval for a test; its cleanup restores it and runs the checks every watch test shares. */
+function fastWatch(t: TestContext, c: Core, ms = 20) {
+  WATCH_TIMING.pollMs = ms;
+  t.after(() => {
+    WATCH_TIMING.pollMs = ORIGINAL_POLL_MS;
+    for (const id of c.inputTargets) assert.ok(c.fake.map.has(id), `input written to command terminal ${id}`);
+    for (const line of c.logs) {
+      const text = line.args.map((a) => inspect(a)).join(" ");
+      assert.ok(!text.includes("CMD_MARK_7f3") && !text.includes("OUT_MARK_9c1"), `log line leaks: ${text}`);
+    }
+  });
+}
+
+async function armed(c: Core, command = "echo CMD_MARK_7f3") {
+  c.state.output = "OUT_MARK_9c1\r\n";
+  const row = await stillRunning(c, command);
+  c.sendNow(row);
+  await until(() => watchKeys(c).length === 1);
+  return row;
+}
+
+const endSession = (c: Core, patch: Record<string, unknown> = {}) =>
+  c.session("term-1", { status: "exited", closeReason: "process-exit", exitCode: 0, ...patch });
+const sentText = (c: Core, i = 0) => (c.sendCalls[i].input as { text: string }[])[0].text;
+const READ = "bb terminal output --plain --tail-bytes 20000 term-1";
+
+test("a watched run posts one completion with the tail and exit 0, then closes the terminal", async (t) => {
+  const c = core(WATCH_SETTINGS);
+  fastWatch(t, c);
+  await armed(c);
+  endSession(c);
+  await until(() => c.closed.length === 1);
+  assert.equal(c.sendCalls.length, 1);
+  const call = c.sendCalls[0];
+  assert.equal(call.mode, "queue-if-active");
+  assert.equal(call.threadId, "thr_1");
+  assert.deepEqual(call.watchKeys, []);
+  const text = sentText(c);
+  assert.ok(text.startsWith("```sh\necho CMD_MARK_7f3\n```"));
+  assert.ok(text.includes("OUT_MARK_9c1"));
+  assert.ok(text.includes(`[Bang Shell, earlier run: finished; exit 0; full output: ${READ}]`));
+  assert.deepEqual(c.closed, ["term-1"]);
+  assert.deepEqual(watchKeys(c), []);
+});
+
+test("exit code 3 is stated", async (t) => {
+  const c = core(WATCH_SETTINGS);
+  fastWatch(t, c);
+  await armed(c);
+  endSession(c, { exitCode: 3 });
+  await until(() => c.sendCalls.length === 1);
+  assert.ok(sentText(c).includes("finished; exit 3;"));
+});
+
+test("the completion is not sent before the row is dispatched", async (t) => {
+  const c = core(WATCH_SETTINGS);
+  fastWatch(t, c);
+  const row = await stillRunning(c, "echo CMD_MARK_7f3");
+  endSession(c);
+  await pause(200);
+  assert.equal(c.sendCalls.length, 0);
+  c.sendNow(row);
+  await until(() => c.sendCalls.length === 1);
+  await pause(150);
+  assert.equal(c.sendCalls.length, 1);
+});
+
+const SILENT: [string, Record<string, unknown>][] = [
+  ["thread-archived", { status: "exited", closeReason: "thread-archived" }],
+  ["thread-deleted", { status: "exited", closeReason: "thread-deleted" }],
+  ["environment-destroyed", { status: "disconnected", closeReason: "environment-destroyed" }],
+  ["user", { status: "exited", closeReason: "user" }],
+];
+for (const [name, patch] of SILENT) {
+  test(`closeReason ${name} ends the watch silently`, async (t) => {
+    const c = core(WATCH_SETTINGS);
+    fastWatch(t, c);
+    await armed(c);
+    c.session("term-1", patch);
+    await until(() => watchKeys(c).length === 0);
+    await pause(100);
+    assert.equal(c.sendCalls.length, 0);
+    assert.deepEqual(c.closed, []);
+  });
+}
+
+test("not found ends the watch silently", async (t) => {
+  const c = core(WATCH_SETTINGS);
+  fastWatch(t, c);
+  await armed(c);
+  c.session("term-1", "missing");
+  await until(() => watchKeys(c).length === 0);
+  await pause(100);
+  assert.equal(c.sendCalls.length, 0);
+  assert.deepEqual(c.closed, []);
+});
+
+for (const closeReason of [null, "daemon-disconnect", "open-timeout"]) {
+  test(`exited with closeReason ${closeReason} posts the lost note without closing`, async (t) => {
+    const c = core(WATCH_SETTINGS);
+    fastWatch(t, c);
+    await armed(c);
+    endSession(c, { closeReason, exitCode: null });
+    await until(() => c.sendCalls.length === 1);
+    assert.ok(sentText(c).includes(`[Bang Shell, earlier run: lost the terminal before the command finished; output so far: ${READ}]`));
+    await pause(100);
+    assert.deepEqual(c.closed, []);
+    assert.deepEqual(watchKeys(c), []);
+  });
+}
+
+test("disconnected keeps polling, then one message on exit", async (t) => {
+  const c = core(WATCH_SETTINGS);
+  fastWatch(t, c);
+  await armed(c);
+  c.session("term-1", { status: "disconnected" });
+  await pause(150);
+  assert.equal(c.sendCalls.length, 0);
+  assert.deepEqual(c.closed, []);
+  assert.equal(watchKeys(c).length, 1);
+  endSession(c);
+  await until(() => c.sendCalls.length === 1);
+  await pause(100);
+  assert.equal(c.sendCalls.length, 1);
+});
+
+test("input while armed suppresses the completion", async (t) => {
+  const c = core(WATCH_SETTINGS);
+  fastWatch(t, c);
+  await armed(c);
+  c.session("term-1", { lastUserInputAt: Date.now() });
+  await until(() => watchKeys(c).length === 0);
+  endSession(c);
+  await pause(150);
+  assert.equal(c.sendCalls.length, 0);
+  assert.deepEqual(c.closed, []);
+});
+
+test("input while the row is held suppresses the completion", async (t) => {
+  const c = core(WATCH_SETTINGS);
+  fastWatch(t, c);
+  const row = await stillRunning(c, "echo CMD_MARK_7f3");
+  c.session("term-1", { lastUserInputAt: Date.now(), status: "exited", closeReason: "process-exit", exitCode: 0 });
+  c.sendNow(row);
+  await pause(250);
+  assert.equal(c.sendCalls.length, 0);
+  assert.deepEqual(watchKeys(c), []);
+  assert.deepEqual(c.closed, []);
+});
+
+test("input before the note drops the watch on its first tick", async (t) => {
+  const c = core(WATCH_SETTINGS);
+  fastWatch(t, c);
+  c.session("term-1", { lastUserInputAt: Date.now() });
+  const row = await stillRunning(c, "echo CMD_MARK_7f3");
+  c.sendNow(row);
+  await pause(250);
+  assert.equal(c.sendCalls.length, 0);
+  assert.deepEqual(watchKeys(c), []);
+  assert.deepEqual(c.closed, []);
+});
+
+test("a session without lastUserInputAt that exits sends nothing", async (t) => {
+  const c = core(WATCH_SETTINGS);
+  fastWatch(t, c);
+  await armed(c);
+  endSession(c, { lastUserInputAt: undefined });
+  await until(() => watchKeys(c).length === 0);
+  await pause(100);
+  assert.equal(c.sendCalls.length, 0);
+  assert.deepEqual(c.closed, []);
+});
+
+for (const mode of ["reject", "accept-then-reject"] as const) {
+  test(`a send that ends in ${mode} is not retried`, async (t) => {
+    const c = core(WATCH_SETTINGS);
+    fastWatch(t, c);
+    await armed(c);
+    c.state.sendMode = mode;
+    endSession(c);
+    await until(() => c.sendCalls.length === 1);
+    await pause(150);
+    assert.equal(c.sendCalls.length, 1);
+    assert.deepEqual(watchKeys(c), []);
+    assert.equal(c.logs.filter((l) => l.level === "warn").length, 1);
+    await pause(WATCH_TIMING.pollMs + 25);
+    assert.deepEqual(c.closed, []);
+  });
+}
+
+test("a failed watch delete never sends while the record exists", async (t) => {
+  const c = core(WATCH_SETTINGS);
+  fastWatch(t, c);
+  await armed(c);
+  c.state.failDeletes = 1;
+  endSession(c);
+  await until(() => c.sendCalls.length === 1);
+  await until(() => c.closed.length === 1);
+  assert.equal(c.state.failDeletes, 0);
+  assert.deepEqual(c.sendCalls[0].watchKeys, []);
+  assert.equal(c.logs.filter((l) => l.level === "warn").length, 1);
+  assert.deepEqual(c.closed, ["term-1"]);
+  assert.deepEqual(watchKeys(c), []);
+});
+
+test("an output read error still sends, with an empty tail", async (t) => {
+  const c = core(WATCH_SETTINGS);
+  fastWatch(t, c);
+  await armed(c);
+  c.state.failCommandOutputs = 1;
+  endSession(c);
+  await until(() => c.sendCalls.length === 1);
+  const text = sentText(c);
+  assert.ok(!text.includes("OUT_MARK_9c1"));
+  assert.ok(text.endsWith(`\`\`\`output\n[Bang Shell, earlier run: finished; exit 0; full output: ${READ}]\n\`\`\``));
+});
+
+test("a long output sends only the cleaned tail", async (t) => {
+  const c = core({ ...WATCH_SETTINGS, outputTailChars: 20 });
+  fastWatch(t, c);
+  c.state.output = `DISCARD_MARK_1${"x".repeat(100)}\r\n`;
+  const row = await stillRunning(c, "echo CMD_MARK_7f3");
+  c.sendNow(row);
+  await until(() => watchKeys(c).length === 1);
+  endSession(c);
+  await until(() => c.sendCalls.length === 1);
+  const text = sentText(c);
+  assert.ok(text.includes(`…\n${"x".repeat(20)}\n[Bang Shell`));
+  assert.ok(!text.includes("DISCARD_MARK_1"));
+  assert.ok(c.commandReads.some((r) => r.tailBytes === 20 * 4 + 4096));
+});
+
+test("the loop polls at WATCH_TIMING.pollMs", async (t) => {
+  for (const path of ["running", "transient"] as const) {
+    const c = core(WATCH_SETTINGS);
+    fastWatch(t, c, 50);
+    await armed(c);
+    const before = c.getCalls.length;
+    if (path === "transient") c.session("term-1", "transient");
+    const start = Date.now();
+    await pause(500);
+    const window = Date.now() - start;
+    const calls = c.getCalls.length - before;
+    assert.ok(calls <= window / 50 + 2, `${path}: ${calls} gets in ${window} ms`);
+    assert.ok(calls >= 2, `${path}: ${calls} gets`);
+    c.reload();
+  }
+});
+
+// ------------------------------------------------ reloads and startup
+
+const seedWatch = (c: Core, over: Record<string, unknown> = {}) =>
+  c.kvStore.set("watch:x", {
+    jobId: "x",
+    threadId: "thr_1",
+    terminalId: "term-9",
+    command: "echo CMD_MARK_7f3",
+    createdAt: Date.now(),
+    ...over,
+  });
+const endSeeded = (c: Core) => c.session("term-9", { status: "exited", closeReason: "process-exit", exitCode: 0 });
+
+test("a reload while armed resumes the watch and posts once", async (t) => {
+  const c = core(WATCH_SETTINGS);
+  fastWatch(t, c);
+  await armed(c);
+  c.reload();
+  await c.load();
+  endSession(c);
+  await until(() => c.sendCalls.length === 1, 6000);
+  await pause(150);
+  assert.equal(c.sendCalls.length, 1);
+  assert.deepEqual(watchKeys(c), []);
+});
+
+test("a reload after the record was deleted, before the send returned, sends nothing more", async (t) => {
+  const c = core(WATCH_SETTINGS);
+  fastWatch(t, c);
+  await armed(c);
+  const release = c.blockSend();
+  endSession(c);
+  await until(() => c.sendCalls.length === 1);
+  assert.deepEqual(watchKeys(c), []);
+  const listed = c.listCalls.watch;
+  c.reload();
+  await c.load();
+  release();
+  await until(() => c.listCalls.watch > listed, 6000);
+  await pause(WATCH_TIMING.pollMs + 25);
+  await settle();
+  assert.equal(c.sendCalls.length, 1);
+  assert.deepEqual(watchKeys(c), []);
+});
+
+test("an expired watch is dropped on its first tick after startup", async (t) => {
+  const c = core(WATCH_SETTINGS);
+  fastWatch(t, c);
+  seedWatch(c, { createdAt: Date.now() - JOB_TTL_MS - 1 });
+  endSeeded(c);
+  await c.load();
+  await until(() => watchKeys(c).length === 0, 6000);
+  await pause(100);
+  assert.equal(c.sendCalls.length, 0);
+  assert.deepEqual(c.closed, []);
+});
+
+test("an old instance whose get resolves after dispose does not send", async (t) => {
+  const c = core(WATCH_SETTINGS);
+  fastWatch(t, c);
+  await armed(c);
+  const hold = c.holdNext("get");
+  await hold.entered;
+  assert.equal(c.state.heldCalls, 1);
+  c.reload();
+  await c.load();
+  endSession(c);
+  const reads = c.commandReads.length;
+  hold.release();
+  await settle();
+  assert.equal(watchKeys(c).length, 1);
+  assert.equal(c.commandReads.length, reads);
+  assert.equal(c.sendCalls.length, 0);
+  await until(() => c.sendCalls.length === 1, 6000);
+  await pause(150);
+  assert.equal(c.sendCalls.length, 1);
+});
+
+test("an old instance whose output read resolves after dispose does not send", async (t) => {
+  const c = core(WATCH_SETTINGS);
+  fastWatch(t, c);
+  await armed(c);
+  await pause(60);
+  endSession(c);
+  const hold = c.holdNext("output");
+  await hold.entered;
+  assert.equal(c.state.heldCalls, 1);
+  c.reload();
+  await c.load();
+  hold.release();
+  await settle();
+  assert.equal(watchKeys(c).length, 1);
+  assert.equal(c.sendCalls.length, 0);
+  await until(() => c.sendCalls.length === 1, 6000);
+  await pause(150);
+  assert.equal(c.sendCalls.length, 1);
+});
+
+test("a failing watch resume does not skip the startup recheck", async (t) => {
+  const c = core(WATCH_SETTINGS);
+  fastWatch(t, c);
+  c.state.failWatchList = true;
+  await c.load();
+  await until(() => c.state.rechecks >= 1, 6000);
+});
+
+test("a failing recheck does not skip watch resumption", async (t) => {
+  const c = core(WATCH_SETTINGS);
+  fastWatch(t, c);
+  c.state.failRecheck = true;
+  seedWatch(c);
+  endSeeded(c);
+  await c.load();
+  await until(() => c.sendCalls.length === 1, 6000);
+  await pause(150);
+  assert.equal(c.sendCalls.length, 1);
+});
+
+test("a watch armed before the startup resume runs one loop and one send", async (t) => {
+  const c = core(WATCH_SETTINGS);
+  fastWatch(t, c, 50);
+  await armed(c);
+  await until(() => c.listCalls.watch >= 1, 6000);
+  await pause(100);
+  const before = c.getCalls.length;
+  const start = Date.now();
+  await pause(500);
+  const window = Date.now() - start;
+  const calls = c.getCalls.length - before;
+  assert.ok(calls <= window / 50 + 2, `${calls} gets in ${window} ms: more than one loop`);
+  assert.ok(calls >= 2, `${calls} gets`);
+  endSession(c);
+  await until(() => c.sendCalls.length === 1);
+  await pause(150);
+  assert.equal(c.sendCalls.length, 1);
+});
+
+test("a kv read failure before the message retries on the next tick and sends once", async (t) => {
+  const c = core(WATCH_SETTINGS);
+  fastWatch(t, c);
+  await armed(c);
+  // Arm only once the loop has read its record and polled the live session: the failure hits deliver's re-read.
+  const polled = c.getCalls.length;
+  await until(() => c.getCalls.length > polled);
+  c.state.failWatchGets = 1;
+  endSession(c);
+  await until(() => c.sendCalls.length === 1);
+  await pause(150);
+  assert.equal(c.state.failWatchGets, 0);
+  assert.equal(c.sendCalls.length, 1);
+  assert.deepEqual(c.sendCalls[0].watchKeys, []);
+  assert.equal(c.logs.filter((l) => l.level === "warn").length, 1);
+  assert.match(String(c.logs.find((l) => l.level === "warn")?.args[0]), /before its message/);
+  assert.deepEqual(watchKeys(c), []);
+});
+
+test("a failing startup cleanup does not skip watch resumption", async (t) => {
+  const c = core(WATCH_SETTINGS);
+  fastWatch(t, c);
+  c.state.failAuthList = 1;
+  seedWatch(c);
+  endSeeded(c);
+  await c.load();
+  await until(() => c.sendCalls.length === 1, 6000);
+  await pause(150);
+  assert.equal(c.sendCalls.length, 1);
+});
+
+// ------------------------------------------------ the completion never runs
+
+const COMPLETION = "```sh\nsleep 9\n```\n\n```output\n!id\n[Bang Shell, earlier run: finished; exit 0; full output: bb terminal output --plain --tail-bytes 20000 term-1]\n```";
+
+for (const requireRunAction of [true, false]) {
+  test(`a plugin-originated completion passes the hook and runs nothing (requireRunAction ${requireRunAction})`, async () => {
+    const c = core({ requireRunAction });
+    await c.load();
+    for (const text of [COMPLETION, `!id\n${COMPLETION}`]) {
+      assert.equal((await c.ask(text, { originPluginId: PLUGIN })).action, "proceed");
+    }
+    await pause(100);
+    assert.deepEqual(c.created, []);
+    assert.deepEqual([...c.kvStore.keys()].filter((k) => /^(auth|job|row):/.test(k)), []);
+  });
+}
+
+const postedCases: [string, Record<string, unknown>, string][] = [
+  ["gated mode", { ...WATCH_SETTINGS, requireRunAction: true }, "!"],
+  ["legacy mode", { ...WATCH_SETTINGS, requireRunAction: false }, "!"],
+  ["legacy mode with a custom prefix", { ...WATCH_SETTINGS, requireRunAction: false, prefix: ">>" }, ">>"],
+];
+for (const [name, settings, prefix] of postedCases) {
+  test(`the completion the plugin actually posted passes the hook and runs nothing (${name})`, async (t) => {
+    const c = core(settings);
+    fastWatch(t, c);
+    await armed(c, `echo CMD_MARK_7f3`);
+    endSession(c);
+    await until(() => c.sendCalls.length === 1);
+    const posted = sentText(c);
+    const created = [...c.created];
+    for (const text of [posted, `${prefix}id\n${posted}`]) {
+      assert.equal((await c.ask(text, { originPluginId: PLUGIN })).action, "proceed");
+    }
+    await pause(100);
+    assert.deepEqual(c.created, created);
+    assert.deepEqual([...c.kvStore.keys()].filter((k) => /^(auth|job|row):/.test(k)), []);
+  });
+}
+
+test("a completion row grouped behind a bound still-held row is held with it", async () => {
+  const c = core({ pollIntervalMs: 50, waitSeconds: 60 });
+  c.state.terminalStatus = "running";
+  await c.load();
+  const { row } = await c.send("sleep 9", OWN);
+  await pause(100);
+  const completion = c.queueRow(COMPLETION, { originPluginId: PLUGIN, waitingOn: null });
+  assert.equal((await c.reask(row!, [row!, completion])).action, "wait");
+});
+
+test("a mixed group holding a legacy !cmd row proceeds and runs nothing", async () => {
+  const c = core({ requireRunAction: false });
+  await c.load();
+  assert.equal((await c.ask(`!id\n${COMPLETION}`, { originPluginId: "mixed" })).action, "proceed");
+  await pause(100);
+  assert.deepEqual(c.created, []);
+  assert.equal(c.kvStore.size, 0);
+});
+
+test("a thread-shell run past threadShellWaitSeconds names its terminal and gets no watch", async (t) => {
+  const c = core({ pollIntervalMs: 50, waitSeconds: 60, threadShellWaitSeconds: 0 });
+  fastWatch(t, c);
+  c.state.firstProgram = { output: "", exit: 0, hold: true };
+  await c.load();
+  const { row } = await c.send("sleep 99", SHELL);
+  await c.drive(row!, () => c.sent.length === 1);
+  assert.match(c.sent[0], new RegExp(`still running in terminal tab "Thread shell" \\(${c.shells[0].id}\\); output so far; read it now with: bb terminal output --plain --tail-bytes 20000 ${c.shells[0].id}\\]`));
+  assert.doesNotMatch(c.sent[0], /posts the final output/);
+  await pause(200);
+  assert.deepEqual(watchKeys(c), []);
+  assert.equal(c.sendCalls.length, 0);
 });

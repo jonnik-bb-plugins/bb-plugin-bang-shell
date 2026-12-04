@@ -6,6 +6,30 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-04
+
+### Added
+
+- A standard run that outlives `waitSeconds` is watched after its still-running
+  message is sent. When the terminal exits, one completion message with the
+  output tail and exit code is posted to the thread (`queue-if-active`), unless
+  you typed into the terminal, edited or cancelled the note, closed the tab,
+  the thread was archived, or 24 hours passed. Watches survive a plugin reload.
+
+### Changed
+
+- The still-running note names the terminal id and the command that reads its
+  output (`bb terminal output --plain --tail-bytes 20000 <id>`), for standard
+  and thread shell runs.
+
+### Fixed
+
+- The output of a long-running command could no longer be found once its
+  terminal exited, because exited terminals leave `bb terminal list` and the
+  Terminal panel, and the note named only the tab title. The note now names
+  the terminal id, and the completion message carries the final output and
+  exit code.
+
 ## [0.5.1] - 2026-11-30
 
 ### Changed
@@ -135,6 +159,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   host where the session runs. The command and its output are sent to the
   agent as two blocks. All tunables are plugin settings.
 
+[0.6.0]: https://github.com/jonnik-bb-plugins/bb-plugin-bang-shell/compare/v0.5.1...v0.6.0
 [0.5.1]: https://github.com/jonnik-bb-plugins/bb-plugin-bang-shell/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/jonnik-bb-plugins/bb-plugin-bang-shell/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/jonnik-bb-plugins/bb-plugin-bang-shell/compare/v0.3.0...v0.4.0

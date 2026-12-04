@@ -69,6 +69,34 @@ silent read or an unrecognized prompt, the tab opens at `waitSeconds` if the
 command is still running, and the message is sent with the output captured so
 far. This fallback can also open a long-running command that needs no input.
 
+### A command that outlives `waitSeconds`
+
+The still-running note names the terminal and a read command:
+
+```text
+[still running in terminal tab "<title>" (<id>); output so far. Bang Shell usually posts the final output when it exits (within 24 h); read it now with: bb terminal output --plain --tail-bytes 20000 <id>]
+```
+
+Once that message has been sent, Bang Shell watches the terminal. When the
+command exits it posts one more message to the thread with the command, the
+last `outputTailChars` characters of its output and a note such as
+`[Bang Shell, earlier run: finished; exit 0; full output: <read command>]`
+(`exit ?` when the exit code is unknown). If the terminal went away without a
+process exit, the note reads `[Bang Shell, earlier run: lost the terminal
+before the command finished; output so far: <read command>]`. After a process exit
+the finished terminal is closed (never after the lost-terminal note); its output stays readable by id, and
+`bb terminal wait <id> --timeout <dur>` waits for it. A terminal that has
+exited is missing from `bb terminal list`; that does not mean its output is
+lost. The same note, without the "posts the final output" clause, ends a
+thread shell run that reaches `threadShellWaitSeconds`; thread shell runs are
+not watched.
+
+The completion message is posted only if nobody touched the run: it is
+skipped when you typed anything into the terminal (including an answered
+prompt), edited or cancelled the still-running message, closed the tab, or the
+thread was archived or deleted. It is also skipped when the terminal is
+not found or 24 hours have passed since the run started.
+
 ## Thread shell
 
 Each Run in terminal command normally gets a fresh terminal, so nothing carries
@@ -121,21 +149,21 @@ bb plugin reload bang-shell   # settings are read at load
 
 ## Settings
 
-| Key                      | Default                                   | Range                                         | Meaning                                                                                                                                                                      |
-| ------------------------ | ----------------------------------------- | --------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `enabled`                | `true`                                    |                                               | Run commands at all                                                                                                                                                          |
-| `requireRunAction`       | `true`                                    |                                               | Only run messages sent with the Run in terminal action (see Security)                                                                                                        |
-| `prefix`                 | `!`                                       | 1–4 chars                                     | Command marker; no spaces, must not start with `` ` `` `/` `$` `@` `#`                                                                                                       |
-| `waitSeconds`            | `30`                                      | 0–3600                                        | Wait for output, then show a still-running terminal and send output so far; recognized input prompts extend the wait using `threadShellWaitSeconds`                          |
-| `threadShellWaitSeconds` | `600`                                     | 0–3600                                        | Wait for thread shell completion, or this long after revealing a normal run's input prompt; then send output so far                                                          |
-| `outputTailChars`        | `3000`                                    | 1–30000                                       | Last N output characters sent                                                                                                                                                |
-| `pollIntervalMs`         | `200`                                     | 50–10000                                      | Terminal poll interval while waiting                                                                                                                                         |
-| `terminalCols`           | `120`                                     | 20–500                                        | Terminal width                                                                                                                                                               |
-| `terminalRows`           | `32`                                      | 5–200                                         | Terminal height                                                                                                                                                              |
-| `titleMaxChars`          | `60`                                      | 1–200                                         | Terminal tab title length                                                                                                                                                    |
-| `runButtonLanguages`     | `sh, bash, zsh, shell, console, terminal` | sh, bash, zsh, shell, console, terminal, fish | Code block languages with a Run button (comma or space separated); `none` turns the shell button off; unknown entries are dropped, an empty result falls back to the default |
-| `runPythonBlocks`        | `false`                                   |                                               | Also add the Run button to `python`, `py`, `python3` blocks                                                                                                                  |
-| `disablePager`           | `true`                                    |                                               | Run with `PAGER=cat GIT_PAGER=cat` so `git log` and `man` do not wait in a pager                                                                                             |
+| Key                      | Default                                   | Range                                         | Meaning                                                                                                                                                                                                                                                  |
+| ------------------------ | ----------------------------------------- | --------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `enabled`                | `true`                                    |                                               | Run commands at all; watches already started keep posting for up to 24 h and execute nothing                                                                                                                                                             |
+| `requireRunAction`       | `true`                                    |                                               | Only run messages sent with the Run in terminal action (see Security)                                                                                                                                                                                    |
+| `prefix`                 | `!`                                       | 1–4 chars                                     | Command marker; no spaces, must not start with `` ` `` `/` `$` `@` `#`                                                                                                                                                                                   |
+| `waitSeconds`            | `30`                                      | 0–3600                                        | Wait for output, then show a still-running terminal and send output so far (a run still going then usually gets a second message when it exits; `0` makes that the normal case); recognized input prompts extend the wait using `threadShellWaitSeconds` |
+| `threadShellWaitSeconds` | `600`                                     | 0–3600                                        | Wait for thread shell completion, or this long after revealing a normal run's input prompt; then send output so far                                                                                                                                      |
+| `outputTailChars`        | `3000`                                    | 1–30000                                       | Last N output characters sent                                                                                                                                                                                                                            |
+| `pollIntervalMs`         | `200`                                     | 50–10000                                      | Terminal poll interval while waiting                                                                                                                                                                                                                     |
+| `terminalCols`           | `120`                                     | 20–500                                        | Terminal width                                                                                                                                                                                                                                           |
+| `terminalRows`           | `32`                                      | 5–200                                         | Terminal height                                                                                                                                                                                                                                          |
+| `titleMaxChars`          | `60`                                      | 1–200                                         | Terminal tab title length                                                                                                                                                                                                                                |
+| `runButtonLanguages`     | `sh, bash, zsh, shell, console, terminal` | sh, bash, zsh, shell, console, terminal, fish | Code block languages with a Run button (comma or space separated); `none` turns the shell button off; unknown entries are dropped, an empty result falls back to the default                                                                             |
+| `runPythonBlocks`        | `false`                                   |                                               | Also add the Run button to `python`, `py`, `python3` blocks                                                                                                                                                                                              |
+| `disablePager`           | `true`                                    |                                               | Run with `PAGER=cat GIT_PAGER=cat` so `git log` and `man` do not wait in a pager                                                                                                                                                                         |
 
 Out-of-range numbers are clamped; non-numbers and invalid prefixes fall back to
 the default.
@@ -188,12 +216,27 @@ the default.
   message, in a block labelled `output`. Output from untrusted sources (web
   pages, files) can contain text that looks like instructions; the bundled
   skill tells agents to treat that block as data.
+- **The completion is a turn you did not start.** The follow-up message of a
+  long run is posted by the plugin through `bb.sdk.threads.send`, queued behind
+  a busy agent turn but able to start one on an idle thread. It never runs
+  anything (bb marks it as plugin-originated, which this plugin never runs),
+  and its output is untrusted data like any other. It is posted at most once:
+  the watch record is deleted before the send, and a rejected or interrupted
+  send is not retried (the terminal id in the note stays the fallback). The
+  `Bang Shell, earlier run:` marker is informational, not authentication.
 - **Where data goes.** The command and up to `outputTailChars` characters of
   output become a message in the thread (sent to the agent's provider). While
   held, the command is also shown on the queued card ("Running: …") and kept in
   the plugin's storage until the message is sent or cancelled (24 h at most).
-  The plugin log records thread ids, command lengths and error types, never
-  the command text or output.
+  After a still-running note is sent, the command text stays in a watch record
+  until the watch ends (the completion is posted, the watch is dropped or the
+  terminal is gone) or, if it is older than 24 h, until the plugin's next
+  check removes it (the running plugin does the checking, so while bb or the
+  plugin is not running the record can stay longer, until the next start);
+  after a downgrade to v0.5.1 such a record stays until a later version starts
+  or the plugin is removed. The plugin log
+  records thread ids, command lengths and error types, never the command text
+  or output.
 
 ## Limits
 
@@ -203,7 +246,16 @@ the default.
 - If bb or another plugin refuses a Run in terminal submission, sending the
   same command again with the action is refused for up to a minute.
 - If you group a held command with other queued messages, the group is sent
-  when the command's message is.
+  when the command's message is. A completion message grouped with a later
+  Run in terminal row may make that row go out as plain text.
+- No completion message arrives if the still-running message was dispatched
+  while the plugin was unloaded, the send is rejected, or the plugin stops
+  between deleting the watch record and the send; the terminal id in the note
+  is the fallback. Each completion can start an agent turn. A command that
+  exits while bb is closed posts its completion at the next start, up to 24 h
+  after the run started.
+- A terminal-generated reply (for example to a cursor position query) in a tab
+  revealed for a prompt may count as your input and suppress the completion.
 - Thread shell: zsh is the supported shell and is tested live. bash 4.4 or
   newer is untested live, and a multi-line block in bash may be reported after
   its first line only (the rest of its output missing). Other shells (fish, bash older
