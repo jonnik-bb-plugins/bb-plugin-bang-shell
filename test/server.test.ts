@@ -69,6 +69,30 @@ test("formatShellMessage emits a command block and a labelled output block", () 
   assert.match(formatShellMessage("a```b", "", { kind: "exited", exitCode: 0 }), /^````sh\na```b\n````$/);
 });
 
+test("formatShellMessage renders the watched and unwatched still-running notes", () => {
+  const read = "bb terminal output --plain --tail-bytes 20000 term_abc";
+  const watched = formatShellMessage("c", "o", { kind: "running", terminalTitle: "t", terminalId: "term_abc", watched: true });
+  assert.ok(
+    watched.endsWith(
+      `[still running in terminal tab "t" (term_abc); output so far. Bang Shell usually posts the final output when it exits (within 24 h); read it now with: ${read}]\n\`\`\``,
+    ),
+  );
+  const plain = formatShellMessage("c", "o", { kind: "running", terminalTitle: "t", terminalId: "term_abc", watched: false });
+  assert.ok(plain.endsWith(`[still running in terminal tab "t" (term_abc); output so far; read it now with: ${read}]\n\`\`\``));
+});
+
+test("formatShellMessage renders completion notes with an explicit exit code", () => {
+  const read = "bb terminal output --plain --tail-bytes 20000 term_abc";
+  const fin = (exitCode: number | null) => formatShellMessage("c", "o", { kind: "finished", exitCode, lost: false, terminalId: "term_abc" });
+  assert.ok(fin(0).includes(`[Bang Shell, earlier run: finished; exit 0; full output: ${read}]`));
+  assert.ok(fin(3).includes("finished; exit 3;"));
+  assert.ok(fin(null).includes("finished; exit ?;"));
+  const lost = formatShellMessage("c", "o", { kind: "finished", exitCode: null, lost: true, terminalId: "term_abc" });
+  assert.ok(lost.includes(`[Bang Shell, earlier run: lost the terminal before the command finished; output so far: ${read}]`));
+  const long = formatShellMessage("c", "x ```` y", { kind: "finished", exitCode: 0, lost: false, terminalId: "term_abc" });
+  assert.match(long, /`````output\nx ```` y\n/);
+});
+
 test("replaceText keeps attachments and drops the other text blocks", () => {
   const content = [
     { type: "text", text: "!ls ", mentions: [] },

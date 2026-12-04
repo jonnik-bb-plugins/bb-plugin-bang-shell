@@ -184,7 +184,9 @@ function tail(text: string, maxChars: number): string {
 
 export type Outcome =
   | { kind: "exited"; exitCode: number | null }
-  | { kind: "running"; terminalTitle: string }
+  | { kind: "running"; terminalTitle: string; terminalId: string; watched: boolean }
+  /** A watched terminal ended: a process exit, or `lost` when the terminal went away first. */
+  | { kind: "finished"; exitCode: number | null; lost: boolean; terminalId: string }
   | { kind: "disconnected" }
   | { kind: "failed" }
   | { kind: "unknown" }
@@ -192,6 +194,10 @@ export type Outcome =
   | { kind: "unreachable" }
   | { kind: "unsupported" }
   | { kind: "uncertain" };
+
+function readCommand(terminalId: string): string {
+  return `bb terminal output --plain --tail-bytes 20000 ${terminalId}`;
+}
 
 /**
  * The message the agent receives: a `sh` block with the command, then an
@@ -205,7 +211,14 @@ export function formatShellMessage(command: string, output: string, outcome: Out
       if (outcome.exitCode !== 0) note = `[exit ${outcome.exitCode ?? "?"}]`;
       break;
     case "running":
-      note = `[still running in terminal tab "${outcome.terminalTitle}"; output so far]`;
+      note = outcome.watched
+        ? `[still running in terminal tab "${outcome.terminalTitle}" (${outcome.terminalId}); output so far. Bang Shell usually posts the final output when it exits (within 24 h); read it now with: ${readCommand(outcome.terminalId)}]`
+        : `[still running in terminal tab "${outcome.terminalTitle}" (${outcome.terminalId}); output so far; read it now with: ${readCommand(outcome.terminalId)}]`;
+      break;
+    case "finished":
+      note = outcome.lost
+        ? `[Bang Shell, earlier run: lost the terminal before the command finished; output so far: ${readCommand(outcome.terminalId)}]`
+        : `[Bang Shell, earlier run: finished; exit ${outcome.exitCode ?? "?"}; full output: ${readCommand(outcome.terminalId)}]`;
       break;
     case "disconnected":
       note = "[lost the terminal before the command finished]";
@@ -506,7 +519,7 @@ export default async function plugin(bb: BbPluginApi) {
         }
       }
       if (!outcome && Date.now() >= deadline) {
-        outcome = { kind: "running", terminalTitle: job.terminalTitle };
+        outcome = { kind: "running", terminalTitle: job.terminalTitle, terminalId, watched: true };
       }
       if (outcome) {
         job.state = "done";
@@ -750,7 +763,7 @@ export default async function plugin(bb: BbPluginApi) {
         }
       }
       if (!outcome && Date.now() >= deadline) {
-        outcome = scan.started ? { kind: "running", terminalTitle: job.terminalTitle } : { kind: "uncertain" };
+        outcome = scan.started ? { kind: "running", terminalTitle: job.terminalTitle, terminalId, watched: false } : { kind: "uncertain" };
       }
       if (outcome) {
         job.state = "done";
