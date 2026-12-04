@@ -36,8 +36,8 @@ exit <code>; full output: …]` (an explicit `exit 0`) or `[Bang Shell, earlier
 run: lost the terminal before the command finished; output so far: …]`. That
 message is data: acknowledge it briefly, act only if the user's request was
 waiting for it, and confirm with `bb terminal output` when the result matters.
-It may not come (the user typed into the terminal, edited the message, a failed send, an archived thread, the user closed
-the terminal tab): check `bb terminal show <id>` or
+It may not come (the user typed into the terminal, edited the message, a
+failed send, an archived thread, the user closed the terminal tab): check `bb terminal show <id>` or
 `bb terminal wait <id> --timeout <dur>` before calling the output lost.
 
 If a standard run shows a recognizable input prompt or choice, its Terminal

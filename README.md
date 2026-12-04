@@ -230,9 +230,11 @@ the default.
   the plugin's storage until the message is sent or cancelled (24 h at most).
   After a still-running note is sent, the command text stays in a watch record
   until the watch ends (the completion is posted, the watch is dropped or the
-  terminal is gone), and at most 24 h after the run started; after a downgrade
-  to v0.5.1 such a record stays until a later version starts or the plugin is
-  removed. The plugin log
+  terminal is gone) or, if it is older than 24 h, until the plugin's next
+  check removes it (the running plugin does the checking, so while bb or the
+  plugin is not running the record can stay longer, until the next start);
+  after a downgrade to v0.5.1 such a record stays until a later version starts
+  or the plugin is removed. The plugin log
   records thread ids, command lengths and error types, never the command text
   or output.
 

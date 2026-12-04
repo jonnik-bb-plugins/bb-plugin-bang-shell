@@ -1834,6 +1834,8 @@ test("the completion is not sent before the row is dispatched", async (t) => {
   assert.equal(c.sendCalls.length, 0);
   c.sendNow(row);
   await until(() => c.sendCalls.length === 1);
+  await pause(150);
+  assert.equal(c.sendCalls.length, 1);
 });
 
 const SILENT: [string, Record<string, unknown>][] = [
