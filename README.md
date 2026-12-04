@@ -229,8 +229,10 @@ the default.
   held, the command is also shown on the queued card ("Running: …") and kept in
   the plugin's storage until the message is sent or cancelled (24 h at most).
   After a still-running note is sent, the command text stays in a watch record
-  until the completion is posted or the watch ends (24 h after the run started
-  at most); a downgrade to v0.5.1 leaves such a record in place. The plugin log
+  until the watch ends (the completion is posted, the watch is dropped or the
+  terminal is gone), and at most 24 h after the run started; after a downgrade
+  to v0.5.1 such a record stays until a later version starts or the plugin is
+  removed. The plugin log
   records thread ids, command lengths and error types, never the command text
   or output.
 

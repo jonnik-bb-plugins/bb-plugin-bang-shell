@@ -1013,9 +1013,10 @@ export default async function plugin(bb: BbPluginApi) {
     await kv.delete(rowKey(entry.id));
   }
 
+  const rowGoneFailed = (error: unknown): void => bb.log.warn(`could not settle a released message row (${errorKind(error)})`);
   bb.events.on("message.queued", ({ entry }) => void onQueued(entry).catch(() => {}));
-  bb.events.on("message.cancelled", ({ entry }) => void onRowGone(entry, "cancelled").catch(() => {}));
-  bb.events.on("message.dispatched", ({ entry }) => void onRowGone(entry, "dispatched").catch(() => {}));
+  bb.events.on("message.cancelled", ({ entry }) => void onRowGone(entry, "cancelled").catch(rowGoneFailed));
+  bb.events.on("message.dispatched", ({ entry }) => void onRowGone(entry, "dispatched").catch(rowGoneFailed));
 
   function holdWait(reason: string, delayMs: number | null): MessageDispatchHookDecision {
     return { action: "wait", reason: reason.slice(0, 200), sendAt: delayMs === null ? null : Date.now() + delayMs };
@@ -1153,6 +1154,7 @@ export default async function plugin(bb: BbPluginApi) {
     } catch (error) {
       bb.log.warn(`could not list terminal watches (${errorKind(error)})`);
     }
+    if (disposed) return;
     await bb.experimental_hooks.recheck("message.dispatch");
   })().catch((error) => bb.log.warn(`startup maintenance failed (${errorKind(error)})`));
 }

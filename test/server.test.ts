@@ -2159,6 +2159,9 @@ test("a kv read failure before the message retries on the next tick and sends on
   const c = core(WATCH_SETTINGS);
   fastWatch(t, c);
   await armed(c);
+  // Arm only once the loop has read its record and polled the live session: the failure hits deliver's re-read.
+  const polled = c.getCalls.length;
+  await until(() => c.getCalls.length > polled);
   c.state.failWatchGets = 1;
   endSession(c);
   await until(() => c.sendCalls.length === 1);
@@ -2167,6 +2170,7 @@ test("a kv read failure before the message retries on the next tick and sends on
   assert.equal(c.sendCalls.length, 1);
   assert.deepEqual(c.sendCalls[0].watchKeys, []);
   assert.equal(c.logs.filter((l) => l.level === "warn").length, 1);
+  assert.match(String(c.logs.find((l) => l.level === "warn")?.args[0]), /before its message/);
   assert.deepEqual(watchKeys(c), []);
 });
 
