@@ -1124,6 +1124,19 @@ export default async function plugin(bb: BbPluginApi) {
       if (!id || !(await kv.get(jobKey(id)))) await kv.delete(key);
     }
     await sleep(1000);
-    if (!disposed) await bb.experimental_hooks.recheck("message.dispatch");
+    if (disposed) return;
+    // Independent of the recheck below: a failure in one never skips the other.
+    try {
+      for (const key of await kv.list(WATCH_PREFIX)) {
+        try {
+          ensureWatch(key.slice(WATCH_PREFIX.length));
+        } catch (error) {
+          bb.log.warn(`could not resume a terminal watch (${errorKind(error)})`);
+        }
+      }
+    } catch (error) {
+      bb.log.warn(`could not list terminal watches (${errorKind(error)})`);
+    }
+    await bb.experimental_hooks.recheck("message.dispatch");
   })().catch((error) => bb.log.warn(`startup maintenance failed (${errorKind(error)})`));
 }

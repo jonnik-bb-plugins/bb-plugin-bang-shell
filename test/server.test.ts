@@ -8,6 +8,7 @@ import plugin, {
   formatShellMessage,
   isOwnSubmission,
   MAX_COMMAND_CHARS,
+  JOB_TTL_MS,
   NO_PAGER_PREFIX,
   WATCH_TIMING,
   messageText,
@@ -2001,4 +2002,122 @@ test("the loop polls at WATCH_TIMING.pollMs", async (t) => {
     assert.ok(calls >= 2, `${path}: ${calls} gets`);
     c.reload();
   }
+});
+
+// ------------------------------------------------ reloads and startup
+
+const seedWatch = (c: Core, over: Record<string, unknown> = {}) =>
+  c.kvStore.set("watch:x", {
+    jobId: "x",
+    threadId: "thr_1",
+    terminalId: "term-9",
+    command: "echo CMD_MARK_7f3",
+    createdAt: Date.now(),
+    ...over,
+  });
+const endSeeded = (c: Core) => c.session("term-9", { status: "exited", closeReason: "process-exit", exitCode: 0 });
+
+test("a reload while armed resumes the watch and posts once", async (t) => {
+  const c = core(WATCH_SETTINGS);
+  fastWatch(t, c);
+  await armed(c);
+  c.reload();
+  await c.load();
+  endSession(c);
+  await until(() => c.sendCalls.length === 1, 6000);
+  await pause(150);
+  assert.equal(c.sendCalls.length, 1);
+  assert.deepEqual(watchKeys(c), []);
+});
+
+test("a reload after the record was deleted, before the send returned, sends nothing more", async (t) => {
+  const c = core(WATCH_SETTINGS);
+  fastWatch(t, c);
+  await armed(c);
+  const release = c.blockSend();
+  endSession(c);
+  await until(() => c.sendCalls.length === 1);
+  assert.deepEqual(watchKeys(c), []);
+  const listed = c.listCalls.watch;
+  c.reload();
+  await c.load();
+  release();
+  await until(() => c.listCalls.watch > listed, 6000);
+  await pause(WATCH_TIMING.pollMs + 25);
+  await settle();
+  assert.equal(c.sendCalls.length, 1);
+  assert.deepEqual(watchKeys(c), []);
+});
+
+test("an expired watch is dropped on its first tick after startup", async (t) => {
+  const c = core(WATCH_SETTINGS);
+  fastWatch(t, c);
+  seedWatch(c, { createdAt: Date.now() - JOB_TTL_MS - 1 });
+  endSeeded(c);
+  await c.load();
+  await until(() => watchKeys(c).length === 0, 6000);
+  await pause(100);
+  assert.equal(c.sendCalls.length, 0);
+  assert.deepEqual(c.closed, []);
+});
+
+test("an old instance whose get resolves after dispose does not send", async (t) => {
+  const c = core(WATCH_SETTINGS);
+  fastWatch(t, c);
+  await armed(c);
+  const hold = c.holdNext("get");
+  await hold.entered;
+  assert.equal(c.state.heldCalls, 1);
+  c.reload();
+  await c.load();
+  endSession(c);
+  const reads = c.commandReads.length;
+  hold.release();
+  await settle();
+  assert.equal(watchKeys(c).length, 1);
+  assert.equal(c.commandReads.length, reads);
+  assert.equal(c.sendCalls.length, 0);
+  await until(() => c.sendCalls.length === 1, 6000);
+  await pause(150);
+  assert.equal(c.sendCalls.length, 1);
+});
+
+test("an old instance whose output read resolves after dispose does not send", async (t) => {
+  const c = core(WATCH_SETTINGS);
+  fastWatch(t, c);
+  await armed(c);
+  await pause(60);
+  endSession(c);
+  const hold = c.holdNext("output");
+  await hold.entered;
+  assert.equal(c.state.heldCalls, 1);
+  c.reload();
+  await c.load();
+  hold.release();
+  await settle();
+  assert.equal(watchKeys(c).length, 1);
+  assert.equal(c.sendCalls.length, 0);
+  await until(() => c.sendCalls.length === 1, 6000);
+  await pause(150);
+  assert.equal(c.sendCalls.length, 1);
+});
+
+test("a failing watch resume does not skip the startup recheck", async (t) => {
+  const c = core(WATCH_SETTINGS);
+  fastWatch(t, c);
+  c.state.failWatchList = true;
+  await c.load();
+  await until(() => c.state.rechecks >= 1, 6000);
+});
+
+test("a failing recheck does not skip watch resumption", async (t) => {
+  const c = core(WATCH_SETTINGS);
+  fastWatch(t, c);
+  c.state.failRecheck = true;
+  seedWatch(c);
+  endSeeded(c);
+  await c.load();
+  await until(() => c.sendCalls.length === 1, 6000);
+  await pause(150);
+  assert.equal(c.sendCalls.length, 1);
 });
