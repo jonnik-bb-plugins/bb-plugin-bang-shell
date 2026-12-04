@@ -45,6 +45,7 @@ export const MAX_COMMAND_CHARS = 8000;
 const AUTH_PREFIX = "auth:";
 const JOB_PREFIX = "job:";
 const ROW_PREFIX = "row:";
+const WATCH_PREFIX = "watch:";
 const SHELL_PREFIX = "shell:";
 /** Bounds for one thread-shell start, each in ms; none is a setting. */
 const PROMPT_WAIT_MS = 3000;
@@ -293,6 +294,17 @@ interface JobRecord extends Authorization {
   nonce?: string;
   /** Normal run: reveal once and preserve its input grace period across reloads. */
   revealedAt?: number;
+  /** A standard run reported "still running": its terminal is watched once the note is dispatched. */
+  watched?: true;
+}
+
+/** Armed once the unedited still-running note is dispatched; lives until the watch ends. */
+interface WatchRecord {
+  jobId: string;
+  threadId: string;
+  terminalId: string;
+  command: string;
+  createdAt: number;
 }
 
 const PROCEED: MessageDispatchHookDecision = { action: "proceed" };
@@ -520,6 +532,7 @@ export default async function plugin(bb: BbPluginApi) {
       }
       if (!outcome && Date.now() >= deadline) {
         outcome = { kind: "running", terminalTitle: job.terminalTitle, terminalId, watched: true };
+        job.watched = true;
       }
       if (outcome) {
         job.state = "done";
@@ -861,18 +874,39 @@ export default async function plugin(bb: BbPluginApi) {
     }
   }
 
+  const watching = new Set<string>();
+  const watchKey = (jobId: string) => `${WATCH_PREFIX}${jobId}`;
+
+  /** At most one loop per watch record in this process. */
+  function ensureWatch(jobId: string): void {
+    if (watching.has(jobId) || disposed) return;
+    watching.add(jobId);
+  }
+
   /** The held row left the queue: cancelled, sent by hand, or sent after its rewrite. */
-  async function onRowGone(entry: ThreadQueuedMessage): Promise<void> {
+  async function onRowGone(entry: ThreadQueuedMessage, event: "dispatched" | "cancelled"): Promise<void> {
     const id = await kv.get<string>(rowKey(entry.id));
     if (!id) return;
     gone.add(id);
+    let watch: WatchRecord | undefined;
+    if (event === "dispatched") {
+      const job = await kv.get<JobRecord>(jobKey(id));
+      // The row's own text, unedited since the rewrite (not the group's text).
+      if (job?.watched && authKey(job.threadId, messageText(entry.content)) === authKey(job.threadId, job.message ?? "")) {
+        watch = { jobId: id, threadId: job.threadId, terminalId: job.terminalId as string, command: job.command, createdAt: job.createdAt };
+      }
+    }
+    // A reloaded plugin leaves the keys to the live instance.
+    if (disposed) return;
+    if (watch) await kv.set(watchKey(id), watch);
     await kv.delete(jobKey(id));
     await kv.delete(rowKey(entry.id));
+    if (watch) ensureWatch(id);
   }
 
   bb.events.on("message.queued", ({ entry }) => void onQueued(entry).catch(() => {}));
-  bb.events.on("message.cancelled", ({ entry }) => void onRowGone(entry).catch(() => {}));
-  bb.events.on("message.dispatched", ({ entry }) => void onRowGone(entry).catch(() => {}));
+  bb.events.on("message.cancelled", ({ entry }) => void onRowGone(entry, "cancelled").catch(() => {}));
+  bb.events.on("message.dispatched", ({ entry }) => void onRowGone(entry, "dispatched").catch(() => {}));
 
   function holdWait(reason: string, delayMs: number | null): MessageDispatchHookDecision {
     return { action: "wait", reason: reason.slice(0, 200), sendAt: delayMs === null ? null : Date.now() + delayMs };

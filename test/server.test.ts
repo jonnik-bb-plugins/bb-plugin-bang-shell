@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { afterEach, test } from "node:test";
 import plugin, {
   appendBounded,
   authKey,
@@ -270,6 +270,17 @@ const OWN = { experimental_submission: { pluginId: PLUGIN, data: { bangShell: 1 
  * for the paths this plugin uses. Held rows are re-asked only when the plugin
  * schedules it (`sendAt`) or calls `recheck`, as in core.
  */
+type Session = { status: string; closeReason: string | null; exitCode: number | null; lastUserInputAt: number | null };
+type Hold = { enter: () => void; gate: Promise<void> };
+type Sent = { threadId: string; input: unknown; mode: string; watchKeys: string[] };
+
+/** Every core made during a test; `afterEach` reloads them so no watch loop outlives its test. */
+const liveCores: { reload(): void }[] = [];
+afterEach(() => {
+  for (const c of liveCores) c.reload();
+  liveCores.length = 0;
+});
+
 function core(settings: Record<string, unknown> = {}, kvDelayMs = 0) {
   const kvStore = new Map<string, unknown>();
   /** Reads of keys with these prefixes return the value as of the call, after a delay (once each). */
@@ -301,12 +312,40 @@ function core(settings: Record<string, unknown> = {}, kvDelayMs = 0) {
     rechecks: 0,
     outputCalls: 0,
     output: null as string | null,
+    /** The next N `terminals.output` calls on a command terminal throw. */
+    failCommandOutputs: 0,
+    /** The next N `kv.delete` calls on `watch:` keys throw. */
+    failDeletes: 0,
+    failWatchList: false,
+    failRecheck: false,
+    /** How `threads.send` ends: `accept-then-reject` records the call, then throws. */
+    sendMode: "resolve" as "resolve" | "reject" | "accept-then-reject" | "block",
+    /** Calls of `terminals.get` / `terminals.output` that a one-shot hold stopped. */
+    heldCalls: 0,
   };
+  const sessions = new Map<string, Session | "missing" | "transient">();
+  const defaultSession = (): Session => ({ status: "running", closeReason: null, exitCode: null, lastUserInputAt: null });
+  const sendCalls: Sent[] = [];
+  const logs: { level: string; args: unknown[] }[] = [];
+  const commandReads: { terminalId: string; sinceSeq?: number; tailBytes?: number }[] = [];
+  const inputTargets: string[] = [];
+  const listCalls = { watch: 0 };
+  const holds = { get: null as Hold | null, output: null as Hold | null };
+  let sendGate: Promise<void> = Promise.resolve();
+  const log = (level: string) => (...args: unknown[]) => void logs.push({ level, args });
+  async function takeHold(kind: "get" | "output") {
+    const hold = holds[kind];
+    if (!hold) return;
+    holds[kind] = null;
+    state.heldCalls += 1;
+    hold.enter();
+    await hold.gate;
+  }
 
   const bb = {
     pluginId: PLUGIN,
     realtime: { publish: (channel: string, payload: unknown) => reveals.push({ channel, payload }) },
-    log: { info() {}, warn() {}, error() {}, debug() {} },
+    log: { info: log("info"), warn: log("warn"), error: log("error"), debug: log("debug") },
     settings: {
       define(descriptors: Record<string, { default?: unknown }>) {
         return {
@@ -333,8 +372,20 @@ function core(settings: Record<string, unknown> = {}, kvDelayMs = 0) {
           if (kvDelayMs) await pause(Math.random() * kvDelayMs);
           kvStore.set(k, structuredClone(v));
         },
-        delete: async (k: string) => void kvStore.delete(k),
-        list: async (p = "") => [...kvStore.keys()].filter((k) => k.startsWith(p)),
+        delete: async (k: string) => {
+          if (state.failDeletes > 0 && k.startsWith("watch:")) {
+            state.failDeletes -= 1;
+            throw new Error("delete failed");
+          }
+          kvStore.delete(k);
+        },
+        list: async (p = "") => {
+          if (p === "watch:") {
+            listCalls.watch += 1;
+            if (state.failWatchList) throw new Error("list failed");
+          }
+          return [...kvStore.keys()].filter((k) => k.startsWith(p));
+        },
       },
     },
     events: { on: (name: string, fn: (p: { entry: Row }) => void) => void listeners.set(name, fn) },
@@ -342,6 +393,7 @@ function core(settings: Record<string, unknown> = {}, kvDelayMs = 0) {
       on: (_: string, fn: (ctx: unknown) => Promise<Decision>) => void (hook = fn),
       recheck: async () => {
         state.rechecks += 1;
+        if (state.failRecheck) throw new Error("recheck failed");
       },
     },
     sdk: {
@@ -355,10 +407,19 @@ function core(settings: Record<string, unknown> = {}, kvDelayMs = 0) {
           return { id: `term-${created.length}`, title: args.title };
         },
         get: async ({ terminalId }: { terminalId: string }) => {
-          if (fake.map.get(terminalId)!.missing) throw notFound();
-          return { status: fake.map.get(terminalId)!.status };
+          const shell = fake.map.get(terminalId);
+          if (shell) {
+            if (shell.missing) throw notFound();
+            return { status: shell.status };
+          }
+          await takeHold("get");
+          const session = sessions.get(terminalId);
+          if (session === "missing") throw notFound();
+          if (session === "transient") throw new Error("transient");
+          return { id: terminalId, ...(session ?? defaultSession()) };
         },
         input: async ({ terminalId, dataBase64 }: { terminalId: string; dataBase64: string }) => {
+          inputTargets.push(terminalId);
           state.onInput?.();
           return fake.input(terminalId, dataBase64);
         },
@@ -371,6 +432,12 @@ function core(settings: Record<string, unknown> = {}, kvDelayMs = 0) {
             }
             state.shellReads.push({ sinceSeq, tailBytes });
             return fake.output(terminalId, sinceSeq, tailBytes);
+          }
+          await takeHold("output");
+          commandReads.push({ terminalId, sinceSeq, tailBytes });
+          if (state.failCommandOutputs > 0) {
+            state.failCommandOutputs -= 1;
+            throw new Error("output failed");
           }
           state.outputCalls += 1;
           if (state.terminalStatus === "throw") throw new Error("gone");
@@ -389,6 +456,12 @@ function core(settings: Record<string, unknown> = {}, kvDelayMs = 0) {
         close: async ({ terminalId }: { terminalId: string }) => void closed.push(terminalId),
       },
       threads: {
+        send: async (args: { threadId: string; input: unknown; mode: string }) => {
+          const watchKeys = [...kvStore.keys()].filter((k) => k.startsWith("watch:"));
+          sendCalls.push({ threadId: args.threadId, input: args.input, mode: args.mode, watchKeys });
+          if (state.sendMode === "reject" || state.sendMode === "accept-then-reject") throw new Error("send rejected");
+          if (state.sendMode === "block") await sendGate;
+        },
         queuedMessages: {
           list: async ({ threadId }: { threadId: string }) => structuredClone(rows.filter((r) => r.threadId === threadId)),
           update: async (args: { queuedMessageId: string; input: Row["content"]; expectedUpdatedAt: number }) => {
@@ -430,8 +503,43 @@ function core(settings: Record<string, unknown> = {}, kvDelayMs = 0) {
     emit("message.dispatched", row);
   }
 
+  /** One-shot hold on the next `terminals.get` or command-terminal `terminals.output`. */
+  function holdNext(kind: "get" | "output") {
+    let enter!: () => void;
+    let release!: () => void;
+    const entered = new Promise<void>((resolve) => (enter = resolve));
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    holds[kind] = { enter, gate };
+    return { entered, release };
+  }
+
   const api = {
     fake,
+    sessions,
+    sendCalls,
+    logs,
+    commandReads,
+    inputTargets,
+    listCalls,
+    holdNext,
+    /** Patch a command terminal's session; `undefined` removes a field; "missing"/"transient" make `get` throw. */
+    session(terminalId: string, patch: Partial<Record<keyof Session, unknown>> | "missing" | "transient") {
+      if (typeof patch === "string") return void sessions.set(terminalId, patch);
+      const base = sessions.get(terminalId);
+      const next: Record<string, unknown> = typeof base === "object" ? { ...base } : { ...defaultSession() };
+      for (const [k, v] of Object.entries(patch)) {
+        if (v === undefined) delete next[k];
+        else next[k] = v;
+      }
+      sessions.set(terminalId, next as Session);
+    },
+    /** Make `threads.send` wait; returns the release. */
+    blockSend() {
+      let release!: () => void;
+      sendGate = new Promise<void>((resolve) => (release = resolve));
+      state.sendMode = "block";
+      return release;
+    },
     /** The thread shell terminals, in creation order. */
     get shells() {
       return [...fake.map.values()];
@@ -533,6 +641,7 @@ function core(settings: Record<string, unknown> = {}, kvDelayMs = 0) {
       dispatchRow(row);
     },
   };
+  liveCores.push(api);
   return api;
 }
 
@@ -1520,4 +1629,122 @@ test("input prompt: colour codes around a prompt are stripped before matching", 
   c.state.terminalStatus = "exited";
   await c.drive(row!, () => c.sent.length === 1);
   assert.equal(c.reveals.length, 1);
+});
+
+// ------------------------------------------------------ watching a long run
+
+type Core = ReturnType<typeof core>;
+const watchKeys = (c: Core) => [...c.kvStore.keys()].filter((k) => k.startsWith("watch:"));
+
+async function until(check: () => boolean, ms = 4000) {
+  const end = Date.now() + ms;
+  while (!check()) {
+    if (Date.now() > end) throw new Error("timed out");
+    await pause(10);
+  }
+}
+
+/** A standard run past waitSeconds 0: its held row carries the still-running note, not yet dispatched. */
+async function stillRunning(c: Core, command = "sleep 9") {
+  c.state.terminalStatus = "running";
+  await c.load();
+  const { row } = await c.send(command, OWN);
+  await until(() => messageText(row!.content).includes("still running"));
+  return row!;
+}
+
+const WATCH_SETTINGS = { pollIntervalMs: 50, waitSeconds: 0 };
+
+test("a still-running run is watched only after its unedited row is dispatched", async () => {
+  const c = core(WATCH_SETTINGS);
+  const row = await stillRunning(c);
+  assert.deepEqual(watchKeys(c), []);
+  c.sendNow(row);
+  await until(() => watchKeys(c).length === 1);
+  const record = c.kvStore.get(watchKeys(c)[0]) as Record<string, unknown>;
+  assert.deepEqual(Object.keys(record).sort(), ["command", "createdAt", "jobId", "terminalId", "threadId"]);
+  assert.equal(record.terminalId, "term-1");
+  assert.equal(record.command, "sleep 9");
+  assert.equal(record.threadId, "thr_1");
+  assert.equal(watchKeys(c)[0], `watch:${record.jobId}`);
+  assert.deepEqual([...c.kvStore.keys()].filter((k) => k.startsWith("job:") || k.startsWith("row:")), []);
+});
+
+test("a cancelled still-running row creates no watch", async () => {
+  const c = core(WATCH_SETTINGS);
+  const row = await stillRunning(c);
+  c.cancel(row);
+  await pause(150);
+  assert.deepEqual(watchKeys(c), []);
+  assert.equal(c.kvStore.size, 0);
+});
+
+test("a row edited after its rewrite creates no watch", async () => {
+  const c = core(WATCH_SETTINGS);
+  const row = await stillRunning(c);
+  row.content = [{ type: "text", text: "edited by the user", mentions: [] }];
+  c.sendNow(row);
+  await pause(150);
+  assert.deepEqual(watchKeys(c), []);
+});
+
+test("a row sent by hand before its rewrite creates no watch", async () => {
+  const c = core(WATCH_SETTINGS);
+  c.state.failUpdates = 99;
+  c.state.terminalStatus = "running";
+  await c.load();
+  const { row } = await c.send("sleep 9", OWN);
+  await until(() => [...c.kvStore.entries()].some(([k, v]) => k.startsWith("job:") && (v as { watched?: boolean }).watched === true));
+  c.sendNow(row!);
+  await pause(150);
+  assert.deepEqual(watchKeys(c), []);
+});
+
+test("a run that finishes within waitSeconds creates no watch", async () => {
+  const c = core({ pollIntervalMs: 50 });
+  await c.load();
+  const { row } = await c.send("ls", OWN);
+  await c.drive(row!, () => c.sent.length === 1);
+  await pause(100);
+  assert.equal(c.sent.length, 1);
+  assert.deepEqual(watchKeys(c), []);
+});
+
+test("startup never builds a watch from a missing row", async () => {
+  const c = core(WATCH_SETTINGS);
+  const row = await stillRunning(c);
+  c.rows.splice(c.rows.indexOf(row), 1);
+  c.reload();
+  await c.load();
+  await pause(1200);
+  assert.deepEqual(watchKeys(c), []);
+});
+
+test("a disposed instance writes no watch", async () => {
+  const c = core(WATCH_SETTINGS);
+  const row = await stillRunning(c);
+  c.staleReads.set("job:", 300);
+  c.sendNow(row);
+  await pause(60);
+  c.reload();
+  await pause(450);
+  assert.deepEqual(watchKeys(c), []);
+  assert.ok([...c.kvStore.keys()].some((k) => k.startsWith("job:")));
+  assert.ok([...c.kvStore.keys()].some((k) => k.startsWith("row:")));
+});
+
+test("two rows dispatched together: only the unedited one arms", async () => {
+  const c = core(WATCH_SETTINGS);
+  c.state.terminalStatus = "running";
+  await c.load();
+  const a = (await c.send("sleep 1", OWN)).row!;
+  const b = (await c.send("sleep 2", OWN)).row!;
+  await until(() => [a, b].every((r) => messageText(r.content).includes("still running")));
+  b.content = [{ type: "text", text: "edited", mentions: [] }];
+  c.sendNow(a);
+  c.sendNow(b);
+  await until(() => watchKeys(c).length >= 1);
+  await pause(150);
+  assert.equal(watchKeys(c).length, 1);
+  assert.equal((c.kvStore.get(watchKeys(c)[0]) as { command: string }).command, "sleep 1");
 });
